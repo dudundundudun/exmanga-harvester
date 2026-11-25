@@ -1,5 +1,5 @@
 (() => {
-  // === ExManga Harvester Studio v2.0 — Упаковщик PKZIP (STORE + CRC32 + UTF-8) и ComicInfo.xml ===
+  // === ExManga Harvester Studio v2.2.2 — Упаковщик PKZIP (STORE + CRC32 + UTF-8) и ComicInfo.xml ===
   const CRC_TABLE = (() => {
     const t = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -125,7 +125,7 @@
       `  <LanguageISO>${escapeXml(langIso)}</LanguageISO>`,
       `  <Manga>YesAndRightToLeft</Manga>`,
       `  <Web>${escapeXml(meta.galleryUrl || currentHref)}</Web>`,
-      `  <Notes>Downloaded with ExManga Harvester Studio v2.0 (GID: ${meta.gid})</Notes>`,
+      `  <Notes>Downloaded with ExManga Harvester Studio v2.2.2 (GID: ${meta.gid})</Notes>`,
       "</ComicInfo>",
       syncToken ? `<!-- mhs-sync:${syncToken} -->` : null
     ].filter(Boolean);

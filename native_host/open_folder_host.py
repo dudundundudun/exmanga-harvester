@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ExManga Harvester Studio v2.2 — Native Messaging Host for Windows Explorer."""
+"""ExManga Harvester Studio v2.2.2 — Native Messaging Host for Windows Explorer."""
 
 import json
 import os
@@ -63,9 +63,9 @@ def resolve_safe_target(base_dir, sub_path):
             except ValueError:
                 return None, "Invalid target path"
 
-    if os.path.exists(target):
+    if os.path.isdir(target):
         return target, None
-    if os.path.exists(base_abs):
+    if os.path.isdir(base_abs):
         return base_abs, None
     return None, f"Folder does not exist: {base_abs}"
 
@@ -225,7 +225,7 @@ def main():
         action = msg.get("action")
 
         if action == "ping":
-            send_message({"ok": True, "version": "2.2.0"})
+            send_message({"ok": True, "version": "2.2.2"})
             return
 
         if action == "openFolder":

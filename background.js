@@ -1,4 +1,4 @@
-// ExManga Harvester Studio v2.2 — Фоновый сервис (Manifest V3 Service Worker)
+// ExManga Harvester Studio v2.2.2 — Фоновый сервис (Manifest V3 Service Worker)
 
 const NATIVE_HOST_NAME = "com.exmanga.harvester";
 
@@ -34,7 +34,21 @@ const IMAGE_FETCH_TIMEOUT_MS = 25000;
 function isAllowedHttpUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ""));
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    const host = (parsed.hostname || "").toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      /^127\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -251,6 +265,25 @@ async function reinjectOpenGalleryTabs() {
   }
 }
 
+async function injectIntoTab(tabId) {
+  if (typeof tabId !== "number") {
+    return { ok: false, error: "Некорректный ID вкладки" };
+  }
+  try {
+    await chrome.scripting.insertCSS({
+      target: { tabId },
+      files: ["styles.css"]
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["zip_builder.js", "parser.js", "content.js"]
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const res = await chrome.storage.local.get(["harvesterSettings"]);
   const merged = {
@@ -259,6 +292,10 @@ chrome.runtime.onInstalled.addListener(async () => {
   };
   await chrome.storage.local.set({ harvesterSettings: merged });
   await reinjectOpenGalleryTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  reinjectOpenGalleryTabs();
 });
 
 async function fetchOnceWithTimeout(url, credentialsMode, timeoutMs = IMAGE_FETCH_TIMEOUT_MS) {
@@ -290,9 +327,13 @@ async function fetchWithFallback(url, includeCreds) {
   try {
     res = await fetchOnceWithTimeout(url, mode);
   } catch (err) {
-    if (mode === "include" && !isExDomain) {
-      const retryRes = await fetchOnceWithTimeout(url, "omit");
-      if (retryRes.ok) return retryRes;
+    if (mode === "include") {
+      try {
+        const retryRes = await fetchOnceWithTimeout(url, "omit");
+        if (retryRes.ok) return retryRes;
+      } catch {
+        // ignore fallback error and rethrow original
+      }
     }
     throw err;
   }
@@ -337,6 +378,11 @@ function uint8ToBase64(bytes) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!sender || sender.id !== chrome.runtime.id) return false;
   if (!msg || !msg.action) return false;
+
+  if (msg.action === "ensureTabInjected") {
+    injectIntoTab(msg.tabId).then((res) => sendResponse(res));
+    return true;
+  }
 
   if (msg.action === "fetchImageBytes") {
     if (!isAllowedHttpUrl(msg.url)) {

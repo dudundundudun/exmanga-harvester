@@ -145,17 +145,45 @@
   const IDB_STORE = "handles";
   const IDB_KEY = "rootBaseDir";
 
-  function openHandleDB() {
+  function openHandleDB(timeoutMs = 2500) {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          db.createObjectStore(IDB_STORE);
-        }
+      if (typeof indexedDB === "undefined") {
+        reject(new Error("IndexedDB недоступен"));
+        return;
+      }
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(val);
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      const timer = setTimeout(() => {
+        done(reject, new Error("Таймаут открытия IndexedDB"));
+      }, timeoutMs);
+
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onblocked = () => {
+          done(reject, new Error("IndexedDB заблокирован другой вкладкой"));
+        };
+        req.onsuccess = () => {
+          if (settled) {
+            try { req.result.close(); } catch {}
+            return;
+          }
+          done(resolve, req.result);
+        };
+        req.onerror = () => done(reject, req.error || new Error("Ошибка IndexedDB"));
+      } catch (err) {
+        done(reject, err);
+      }
     });
   }
 
@@ -242,13 +270,16 @@
     }
   }
 
-  async function ensureBaseDirectoryHandle(forceNewPicker = false) {
+  async function ensureBaseDirectoryHandle(forceNewPicker = false, knownMissing = false) {
     if (typeof window.showDirectoryPicker !== "function") {
-      throw new Error("Браузер не поддерживает прямой доступ к папкам (File System Access API)");
+      throw new Error(
+        "Браузер не поддерживает прямой доступ к папкам (File System Access API). Выберите формат .CBZ или .ZIP."
+      );
     }
 
-    if (!forceNewPicker) {
-      const existing = await getSavedRootDirHandle();
+    if (!forceNewPicker && !knownMissing) {
+      // Сначала пробуем уже загруженный handle из памяти, чтобы не терять user gesture на ожидании IndexedDB
+      const existing = state.rootDirHandle || (await getSavedRootDirHandle());
       if (existing) {
         try {
           let perm = await existing.queryPermission({ mode: "readwrite" });
@@ -272,7 +303,7 @@
         mode: "readwrite",
         startIn: "downloads"
       });
-      await saveRootDirHandle(picked);
+      saveRootDirHandle(picked).catch(() => {});
       return picked;
     } catch (err) {
       if (err && err.name === "SecurityError") {
@@ -1012,12 +1043,13 @@
     if (state.running) return;
     const meta = detectPageMetadata();
     state.meta = meta;
+    syncUI("Подготовка к загрузке...", true);
 
     let stored = {};
     try {
       stored = await safeStorageGet(["harvesterSettings"]);
     } catch (err) {
-      syncUI(`Остановлено: ${err.message || String(err)}`);
+      syncUI(`Остановлено: ${err.message || String(err)}`, true);
       return;
     }
 
@@ -1085,10 +1117,8 @@
         rootDirName = rootHandle.name || "Выбранная папка";
         updateFolderBtnLabel(rootDirName, "granted");
 
-        const syncedPath = await ensureExplorerPathSyncedForHandle(rootHandle, forceNewFromSync);
-        if (syncedPath) {
-          settings.baseFolderFullPath = syncedPath;
-        }
+        // Синхронизацию пути для Проводника запускаем в фоне, чтобы не блокировать старт скачивания
+        ensureExplorerPathSyncedForHandle(rootHandle, forceNewFromSync).catch(() => {});
         settings.needsFolderHandleSync = false;
       } catch (err) {
         if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
@@ -1184,17 +1214,23 @@
       }
     }
 
-    if (settings.saveMode === "folder" && !targetMangaDirHandle) {
-      targetMangaDirHandle = await getOrCreateSubfolderHandle(rootHandle, folderName);
-      state.lastMangaDirHandle = targetMangaDirHandle;
-      state.lastMatchedSubpath = folderName;
-      if (!forceRedownload && settings.smartResume !== false) {
-        existingPagesMap = await scanExistingPagePrefixes(targetMangaDirHandle);
+    try {
+      if (settings.saveMode === "folder" && !targetMangaDirHandle) {
+        syncUI(`Создание папки "${folderName}"...`, true);
+        targetMangaDirHandle = await getOrCreateSubfolderHandle(rootHandle, folderName);
+        state.lastMangaDirHandle = targetMangaDirHandle;
+        state.lastMatchedSubpath = folderName;
+        if (!forceRedownload && settings.smartResume !== false) {
+          existingPagesMap = await scanExistingPagePrefixes(targetMangaDirHandle);
+        }
       }
-    }
 
-    if (settings.saveMode === "folder" && targetMangaDirHandle && settings.includeComicInfo !== false) {
-      await writeComicInfoDirectly(targetMangaDirHandle, meta, true);
+      if (settings.saveMode === "folder" && targetMangaDirHandle && settings.includeComicInfo !== false) {
+        await writeComicInfoDirectly(targetMangaDirHandle, meta, true);
+      }
+    } catch (err) {
+      syncUI(`Ошибка подготовки папки: ${err?.message || String(err)}`, true);
+      return;
     }
 
     state.running = true;
@@ -1473,6 +1509,7 @@
 
   let uiEls = null;
   let readerObserver = null;
+  let mountObserver = null;
 
   function updateFolderBtnLabel(dirName, permState = "granted") {
     if (!uiEls || !uiEls.pickDirBtn) return;
@@ -1523,11 +1560,17 @@
     }
   }
 
-  function syncUI(statusText) {
+  function syncUI(statusText, forceShow = false) {
     if (statusText) state.statusText = statusText;
     if (!uiEls) return;
     const pct = state.total > 0 ? Math.round((state.current / state.total) * 100) : 0;
-    uiEls.progressWrap.classList.toggle("active", state.running || state.current > 0);
+    const hasCustomStatus = Boolean(
+      state.statusText && state.statusText !== "Готов к работе"
+    );
+    uiEls.progressWrap.classList.toggle(
+      "active",
+      Boolean(forceShow || state.running || state.current > 0 || hasCustomStatus)
+    );
     uiEls.progressFill.style.width = `${pct}%`;
     uiEls.statusLabel.textContent = state.statusText;
     uiEls.counterLabel.textContent =
@@ -1565,34 +1608,43 @@
     }
   }
 
-  async function mountPanel() {
+  function findGalleryMountAnchor() {
+    if (isGalleryPage) {
+      const gdt = document.querySelector("#gdt");
+      if (gdt && gdt.parentNode) return { mode: "before", el: gdt };
+      const gtb = document.querySelector(".gtb");
+      if (gtb && gtb.parentNode) return { mode: "after", el: gtb };
+      const gm = document.querySelector("#gm");
+      if (gm && gm.parentNode) return { mode: "after", el: gm };
+      return null;
+    }
+    const i1 = document.querySelector("#i1");
+    const i2 = document.querySelector("#i2");
+    if (i1 && i2) return { mode: "before", el: i2 };
+    const i3 = document.querySelector("#i3");
+    if (i3 && i3.parentNode) return { mode: "before", el: i3 };
+    return null;
+  }
+
+  async function mountPanel(allowBodyFallback = false) {
+    if (instanceAborted) return false;
+    if (!document.body) return false;
+
+    const meta = detectPageMetadata();
+    const anchor = findGalleryMountAnchor();
+    if (!meta.gid) {
+      return false;
+    }
+    if (!anchor && !allowBodyFallback) {
+      return false;
+    }
+
     const oldPanel = document.getElementById("mhs-root-panel");
     if (oldPanel) {
       oldPanel.remove();
     }
 
-    const meta = detectPageMetadata();
-    if (!meta.gid || (!document.querySelector("#gdt") && !document.querySelector("#i3"))) {
-      return;
-    }
     state.meta = meta;
-
-    let s = {};
-    try {
-      const stored = await safeStorageGet(["harvesterSettings"]);
-      s = stored.harvesterSettings || {};
-    } catch {
-      s = {};
-    }
-
-    const curMode = s.saveMode === "picker" ? "folder" : (s.saveMode || "folder");
-    state.lastSaveMode = curMode;
-
-    const dirStatus = await querySavedDirPermissionStatus();
-    state.folderPermission = dirStatus.state;
-    if (dirStatus.handle) {
-      state.rootDirHandle = dirStatus.handle;
-    }
 
     const panel = document.createElement("div");
     panel.id = "mhs-root-panel";
@@ -1600,7 +1652,7 @@
     panel.innerHTML = `
       <div class="mhs-header">
         <div class="mhs-title">
-          <span>ExManga Harvester v2.2</span>
+          <span>ExManga Harvester v2.2.2</span>
           <span class="mhs-badge" id="mhs-badge-meta"></span>
           <span class="mhs-badge" id="mhs-badge-existing" style="display:none;"></span>
         </div>
@@ -1649,21 +1701,15 @@
       </div>
     `;
 
-    if (isGalleryPage) {
-      const gdt = document.querySelector("#gdt");
-      if (gdt && gdt.parentNode) {
-        gdt.parentNode.insertBefore(panel, gdt);
+    // Вставляем панель в DOM сразу, не дожидаясь IndexedDB и chrome.storage
+    if (anchor && anchor.el && anchor.el.parentNode) {
+      if (anchor.mode === "after") {
+        anchor.el.parentNode.insertBefore(panel, anchor.el.nextSibling);
       } else {
-        document.body.prepend(panel);
+        anchor.el.parentNode.insertBefore(panel, anchor.el);
       }
     } else {
-      const i1 = document.querySelector("#i1");
-      const i2 = document.querySelector("#i2");
-      if (i1 && i2) {
-        i1.insertBefore(panel, i2);
-      } else {
-        document.body.prepend(panel);
-      }
+      document.body.prepend(panel);
     }
 
     uiEls = {
@@ -1686,20 +1732,17 @@
     };
 
     uiEls.badgeMeta.textContent = `GID: ${meta.gid} • ${meta.totalPages} стр.`;
-    const previewSubfolder = buildFolderPath(s.folderTemplate || "{title}", meta.gid, meta.title);
-    uiEls.folderPreview.textContent = `Папка манги: ${previewSubfolder}`;
-    uiEls.folderPreview.title = previewSubfolder;
+    const initialSubfolder = buildFolderPath("{title}", meta.gid, meta.title);
+    uiEls.folderPreview.textContent = `Папка манги: ${initialSubfolder}`;
+    uiEls.folderPreview.title = initialSubfolder;
 
     uiEls.startInput.max = String(meta.totalPages);
     uiEls.startInput.value = String(meta.startPage);
     uiEls.endInput.max = String(meta.totalPages);
     uiEls.endInput.value = String(meta.totalPages);
-    uiEls.modeSelect.value = curMode;
-    uiEls.qualitySelect.value = s.quality === "original" ? "original" : "webp";
-
-    updateFolderBtnLabel(dirStatus.name, dirStatus.state);
-
-    await refreshExistingStatusOnPanel(s.folderTemplate || "{title}");
+    uiEls.modeSelect.value = "folder";
+    uiEls.qualitySelect.value = "webp";
+    updateFolderBtnLabel("", "missing");
 
     const saveInlineSelects = async () => {
       try {
@@ -1755,21 +1798,29 @@
     });
 
     uiEls.startBtn.addEventListener("click", async (e) => {
+      if (state.running) return;
       const forceRedownload = Boolean(e.shiftKey);
       const chosenMode = uiEls.modeSelect.value;
       let rootHandle = null;
       if (chosenMode === "folder") {
         try {
           const forceNew = state.folderPermission === "resync_needed";
-          rootHandle = await ensureBaseDirectoryHandle(forceNew);
+          const knownMissing = !state.rootDirHandle && state.folderPermission === "missing";
+          syncUI("Выберите или подтвердите базовую папку...", true);
+          rootHandle = await ensureBaseDirectoryHandle(forceNew, knownMissing);
           state.rootDirHandle = rootHandle;
           state.folderPermission = "granted";
           updateFolderBtnLabel(rootHandle.name, "granted");
         } catch (err) {
           if (err && err.name === "AbortError") {
-            syncUI("Выбор папки отменён");
+            syncUI("Выбор папки отменён.", true);
+          } else if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
+            highlightButton(
+              uiEls.pickDirBtn,
+              "Нажмите «📁 Выбрать базовую папку» (или выберите формат .CBZ / .ZIP), чтобы разрешить запись."
+            );
           } else {
-            syncUI(`Не удалось выбрать папку: ${err?.message || String(err)}`);
+            syncUI(`Не удалось выбрать папку: ${err?.message || String(err)}`, true);
           }
           return;
         }
@@ -1783,7 +1834,10 @@
         },
         rootHandle,
         forceRedownload
-      );
+      ).catch((err) => {
+        console.error("[ExManga Harvester] Непредвиденная ошибка запуска:", err);
+        syncUI(`Ошибка запуска: ${err?.message || String(err)}`, true);
+      });
     });
 
     uiEls.pauseBtn.addEventListener("click", () => {
@@ -1813,6 +1867,48 @@
         readerObserver.observe(i2, { childList: true, subtree: true, characterData: true });
       }
     }
+
+    // Асинхронная догрузка настроек, статуса папки и проверки дубликатов — не блокирует отображение и кнопки
+    (async () => {
+      try {
+        let s = {};
+        try {
+          const stored = await safeStorageGet(["harvesterSettings"]);
+          s = stored.harvesterSettings || {};
+        } catch {
+          s = {};
+        }
+        if (instanceAborted || !uiEls) return;
+
+        const curMode = s.saveMode === "picker" ? "folder" : (s.saveMode || "folder");
+        state.lastSaveMode = curMode;
+        uiEls.modeSelect.value = curMode;
+        uiEls.qualitySelect.value = s.quality === "original" ? "original" : "webp";
+
+        const previewSubfolder = buildFolderPath(s.folderTemplate || "{title}", meta.gid, meta.title);
+        uiEls.folderPreview.textContent = `Папка манги: ${previewSubfolder}`;
+        uiEls.folderPreview.title = previewSubfolder;
+
+        const dirStatus = await querySavedDirPermissionStatus().catch(() => ({
+          state: "missing",
+          name: "",
+          handle: null
+        }));
+        if (instanceAborted || !uiEls) return;
+
+        state.folderPermission = dirStatus.state;
+        if (dirStatus.handle) {
+          state.rootDirHandle = dirStatus.handle;
+        }
+        updateFolderBtnLabel(dirStatus.name, dirStatus.state);
+
+        await refreshExistingStatusOnPanel(s.folderTemplate || "{title}");
+      } catch (err) {
+        console.warn("[ExManga Harvester] Не удалось обновить статус панели:", err);
+      }
+    })();
+
+    return true;
   }
 
   const onStorageChanged = (changes, areaName) => {
@@ -1946,6 +2042,10 @@
         readerObserver.disconnect();
         readerObserver = null;
       }
+      if (mountObserver) {
+        mountObserver.disconnect();
+        mountObserver = null;
+      }
       try {
         if (isExtensionContextValid()) {
           chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -1958,5 +2058,63 @@
     { once: true }
   );
 
-  mountPanel();
+  function bootstrapPanel() {
+    if (instanceAborted) return;
+    mountPanel(false)
+      .then((mounted) => {
+        if (mounted || instanceAborted) return;
+
+        // Если DOM галереи ещё догружается — ждём появления якоря (#gdt / .gtb / #gm / #i3)
+        let settled = false;
+        const finishRetry = (allowFallback) => {
+          if (settled || instanceAborted) return;
+          mountPanel(allowFallback)
+            .then((ok) => {
+              if (ok) {
+                settled = true;
+                if (mountObserver) {
+                  mountObserver.disconnect();
+                  mountObserver = null;
+                }
+              }
+            })
+            .catch((err) => {
+              console.error("[ExManga Harvester] Ошибка повторного монтирования панели:", err);
+            });
+        };
+
+        if (document.documentElement) {
+          mountObserver = new MutationObserver(() => {
+            if (findGalleryMountAnchor()) {
+              finishRetry(false);
+            }
+          });
+          mountObserver.observe(document.documentElement, { childList: true, subtree: true });
+        }
+
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", () => finishRetry(false), { once: true });
+        }
+
+        // Последний резервный шанс через 3 с, если сайт изменил ID контейнеров
+        setTimeout(() => {
+          if (!settled && !instanceAborted && !document.getElementById("mhs-root-panel")) {
+            finishRetry(true);
+          }
+        }, 3000);
+
+        // Останавливаем наблюдение через 10 с, чтобы не тратить ресурсы
+        setTimeout(() => {
+          if (mountObserver) {
+            mountObserver.disconnect();
+            mountObserver = null;
+          }
+        }, 10000);
+      })
+      .catch((err) => {
+        console.error("[ExManga Harvester] Ошибка инициализации панели:", err);
+      });
+  }
+
+  bootstrapPanel();
 })();

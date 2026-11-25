@@ -27,6 +27,11 @@ let activeTabId = null;
 let isSupportedGalleryTab = false;
 let initializedForGid = null;
 let lastFolderPermState = "missing";
+const autoInjectAttemptedTabs = new Set();
+
+function isSupportedGalleryUrl(url) {
+  return /^https?:\/\/([^/]*\.)?(exhentai|e-hentai)\.org\/(g|s)\//i.test(String(url || ""));
+}
 
 async function loadSettings() {
   const res = await chrome.storage.local.get(["harvesterSettings"]);
@@ -168,6 +173,25 @@ async function pollTabStatus() {
       els.btnStart.disabled = true;
       els.btnPause.disabled = true;
       els.btnCancel.disabled = true;
+
+      if (isSupportedGalleryUrl(tab.url) && !autoInjectAttemptedTabs.has(activeTabId)) {
+        autoInjectAttemptedTabs.add(activeTabId);
+        els.statusText.textContent = "Подключаю панель на странице...";
+        chrome.runtime.sendMessage(
+          { action: "ensureTabInjected", tabId: activeTabId },
+          (injResp) => {
+            if (chrome.runtime.lastError || !injResp || !injResp.ok) {
+              els.statusText.textContent =
+                "Не удалось встроить панель. Обновите страницу (F5) или проверьте права сайта в chrome://extensions.";
+              return;
+            }
+            setTimeout(pollTabStatus, 250);
+          }
+        );
+      } else if (isSupportedGalleryUrl(tab.url)) {
+        els.statusText.textContent =
+          "Панель не отвечает — обновите страницу (F5) или проверьте доступ к сайту в chrome://extensions.";
+      }
       return;
     }
 
@@ -304,6 +328,6 @@ loadSettings().then(() => {
   pollTimer = setInterval(pollTabStatus, 800);
 });
 
-window.addEventListener("unload", () => {
+window.addEventListener("pagehide", () => {
   if (pollTimer) clearInterval(pollTimer);
 });

@@ -1,4 +1,12 @@
+#mhs-root-panel.mhs-panel,
 .mhs-panel {
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  position: relative;
+  z-index: 1000;
+  clear: both;
+  width: calc(100% - 16px);
   box-sizing: border-box;
   margin: 12px auto;
   max-width: 980px;

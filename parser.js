@@ -1,5 +1,5 @@
 (() => {
-  // === ExManga Harvester Studio v2.0 — Парсер метаданных, пагинации и страниц ридера ===
+  // === ExManga Harvester Studio v2.2.2 — Парсер метаданных, пагинации и страниц ридера ===
 
   function sanitizeName(str, maxLen = 95) {
     let clean = (str || "Manga")
@@ -63,7 +63,7 @@
     let totalPages = 0;
     let perPage = 0;
 
-    const rangeMatch = gpcText.match(/Showing\s+([\d,]+)\s*-\s*([\d,]+)\s+of\s+([\d,]+)\s+images/i);
+    const rangeMatch = gpcText.match(/Showing\s+([\d,]+)\s*[-–—]\s*([\d,]+)\s+of\s+([\d,]+)\s+images/i);
     if (rangeMatch) {
       const startIdx = Number(rangeMatch[1].replace(/,/g, ""));
       const endIdx = Number(rangeMatch[2].replace(/,/g, ""));
