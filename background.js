@@ -9,7 +9,9 @@ const DEFAULT_SETTINGS = {
   maxRetries: 3,                          // Попытки смены зеркала через ?nl=...
   folderTemplate: "{title}",              // "{title}" | "[{gid}] {title}" | "Manga/{title}"
   fileTemplate: "{page_pad}_{orig_name}", // "{page_pad}" | "{page_pad}_{orig_name}"
-  baseFolderFullPath: "C:\\Users\\Alexey\\Pictures\\MANGA", // Полный путь к базовой папке для Проводника Windows
+  baseFolderFullPath: "",                 // Полный путь к базовой папке для Проводника Windows
+  syncedHandleName: "",                   // Имя папки, привязанной через File System Access API
+  needsFolderHandleSync: false,           // Требуется ли перевыбор папки на странице после смены пути
   smartResume: true,                      // Пропускать уже скачанные файлы в папке
   includeComicInfo: true,                 // Добавлять ComicInfo.xml с метаданными и тегами
   fallbackOriginal: true                  // Авто-фоллбэк на WebP при лимите GP/509 у fullimg
@@ -48,28 +50,30 @@ function canSendCredentialsTo(rawUrl) {
 }
 
 function sanitizeDownloadRelativePath(rawPath) {
-  return String(rawPath || "Manga/ComicInfo.xml")
-    .replace(/\\/g, "/")
-    .split("/")
-    .filter((part) => part && part !== "." && part !== "..")
-    .map((part, idx, arr) => {
-      const isLast = idx === arr.length - 1;
-      let clean = part
-        .replace(/[\\/:*?"<>|~\x00-\x1f]/g, "_")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!isLast) {
-        clean = clean.replace(/^[. ]+|[. ]+$/g, "");
-      } else {
-        clean = clean.replace(/^[. ]+/, "");
-      }
-      if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i.test(clean)) {
-        clean = `_${clean}`;
-      }
-      return clean || (isLast ? "ComicInfo.xml" : "Manga");
-    })
-    .filter(Boolean)
-    .join("/");
+  return (
+    String(rawPath || "Manga.cbz")
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter((part) => part && part !== "." && part !== "..")
+      .map((part, idx, arr) => {
+        const isLast = idx === arr.length - 1;
+        let clean = part
+          .replace(/[\\/:*?"<>|~\x00-\x1f]/g, "_")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!isLast) {
+          clean = clean.replace(/^[. ]+|[. ]+$/g, "");
+        } else {
+          clean = clean.replace(/^[. ]+/, "");
+        }
+        if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i.test(clean)) {
+          clean = `_${clean}`;
+        }
+        return clean || (isLast ? "Manga.cbz" : "Manga");
+      })
+      .filter(Boolean)
+      .join("/") || "Manga.cbz"
+  );
 }
 
 async function getLastDownloadId() {
@@ -119,7 +123,7 @@ function sendNativeHostRequest(payload) {
   });
 }
 
-function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", timeoutMs = 60000) {
+function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", timeoutMs = 180000) {
   const filename = sanitizeDownloadRelativePath(rawFilename);
   return new Promise((resolve) => {
     chrome.downloads.download(
@@ -133,6 +137,7 @@ function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", time
         if (chrome.runtime.lastError || typeof downloadId !== "number") {
           resolve({
             ok: false,
+            downloadStarted: false,
             error: chrome.runtime.lastError?.message || "Не удалось создать задачу загрузки"
           });
           return;
@@ -148,11 +153,18 @@ function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", time
         };
 
         const onChanged = (delta) => {
-          if (delta.id !== downloadId) return;
-          if (delta.state && delta.state.current === "complete") {
-            finish({ ok: true, downloadId, filename });
-          } else if (delta.state && delta.state.current === "interrupted") {
-            finish({ ok: false, downloadId, error: "Загрузка прервана" });
+          if (delta.id !== downloadId || !delta.state) return;
+          if (delta.state.current === "complete") {
+            finish({ ok: true, downloadStarted: true, downloadId, filename });
+          } else if (delta.state.current === "interrupted") {
+            const errCode = delta.error && delta.error.current ? ` (${delta.error.current})` : "";
+            finish({
+              ok: false,
+              downloadStarted: true,
+              interrupted: true,
+              downloadId,
+              error: `Загрузка прервана${errCode}`
+            });
           }
         };
 
@@ -161,15 +173,55 @@ function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", time
         chrome.downloads.search({ id: downloadId }, (items) => {
           if (items && items[0]) {
             if (items[0].state === "complete") {
-              finish({ ok: true, downloadId, filename, fullPath: items[0].filename });
+              finish({
+                ok: true,
+                downloadStarted: true,
+                downloadId,
+                filename,
+                fullPath: items[0].filename
+              });
             } else if (items[0].state === "interrupted") {
-              finish({ ok: false, downloadId, error: "Загрузка прервана" });
+              const errCode = items[0].error ? ` (${items[0].error})` : "";
+              finish({
+                ok: false,
+                downloadStarted: true,
+                interrupted: true,
+                downloadId,
+                error: `Загрузка прервана${errCode}`
+              });
             }
           }
         });
 
         const timer = setTimeout(() => {
-          finish({ ok: false, downloadId, error: "Таймаут ожидания записи файла" });
+          chrome.downloads.search({ id: downloadId }, (items) => {
+            const item = items && items[0];
+            if (item && item.state === "complete") {
+              finish({
+                ok: true,
+                downloadStarted: true,
+                downloadId,
+                filename,
+                fullPath: item.filename
+              });
+            } else if (item && item.state === "in_progress") {
+              finish({
+                ok: true,
+                stillInProgress: true,
+                downloadStarted: true,
+                downloadId,
+                filename
+              });
+            } else {
+              finish({
+                ok: false,
+                downloadStarted: true,
+                timedOut: true,
+                downloadId,
+                error: "Таймаут ожидания записи файла"
+              });
+            }
+          });
         }, timeoutMs);
       }
     );
@@ -231,22 +283,41 @@ async function fetchOnceWithTimeout(url, credentialsMode, timeoutMs = IMAGE_FETC
 }
 
 async function fetchWithFallback(url, includeCreds) {
-  const allowCreds = Boolean(includeCreds && canSendCredentialsTo(url));
+  const isExDomain = canSendCredentialsTo(url);
+  const mode = includeCreds && isExDomain ? "include" : "omit";
+
+  let res;
   try {
-    const res = await fetchOnceWithTimeout(url, allowCreds ? "include" : "omit");
-    if (res.ok) return res;
-    if (allowCreds) {
-      const retryRes = await fetchOnceWithTimeout(url, "omit");
-      if (retryRes.ok) return retryRes;
-    }
-    throw new Error(`HTTP ${res.status}`);
+    res = await fetchOnceWithTimeout(url, mode);
   } catch (err) {
-    if (allowCreds) {
+    if (mode === "include" && !isExDomain) {
       const retryRes = await fetchOnceWithTimeout(url, "omit");
       if (retryRes.ok) return retryRes;
     }
     throw err;
   }
+
+  if (res.ok) return res;
+
+  let errDetail = "";
+  let isQuotaStatus = res.status === 509;
+  try {
+    const errText = (await res.text()).slice(0, 600);
+    if (/requires GP|bandwidth|limit|509|exceeded|insufficient|temporarily unavailable/i.test(errText)) {
+      isQuotaStatus = true;
+      errDetail = errText.replace(/<[^>]+>/g, " ").trim().slice(0, 90);
+    }
+  } catch {
+    // ignore body read errors
+  }
+
+  const httpErr = new Error(
+    isQuotaStatus
+      ? `Лимит сервера/GP для оригинала (HTTP ${res.status}${errDetail ? ": " + errDetail : ""})`
+      : `HTTP ${res.status}`
+  );
+  httpErr.isQuotaOrLimit = isQuotaStatus;
+  throw httpErr;
 }
 
 function uint8ToBase64(bytes) {
@@ -280,6 +351,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const includeCreds = Boolean(msg.includeCredentials);
     fetchWithFallback(msg.url, includeCreds)
       .then(async (res) => {
+        if (/(^|\/)(509s?\.gif)(\?|$)/i.test(res.url || "")) {
+          sendResponse({
+            ok: false,
+            isQuotaOrLimit: true,
+            error: "Достигнут лимит трафика изображений (509.gif)"
+          });
+          return;
+        }
+
         const contentType = (res.headers.get("content-type") || "").toLowerCase();
         const isBinaryImage =
           !contentType ||
@@ -325,7 +405,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((err) => {
         sendResponse({
           ok: false,
-          isQuotaOrLimit: false,
+          isQuotaOrLimit: Boolean(err && err.isQuotaOrLimit),
           error: err && err.message ? err.message : String(err)
         });
       });
@@ -338,7 +418,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const stored = await chrome.storage.local.get(["harvesterSettings"]);
       const baseDir =
         (msg.baseDir || "").trim() ||
-        (stored?.harvesterSettings?.baseFolderFullPath || DEFAULT_SETTINGS.baseFolderFullPath);
+        (stored?.harvesterSettings?.baseFolderFullPath || "").trim();
+      if (!baseDir) {
+        sendResponse({
+          ok: false,
+          emptyBaseDir: true,
+          error: "Путь базовой папки для Проводника не задан"
+        });
+        return;
+      }
       const subPath = msg.subPath || "";
       const nativeRes = await sendNativeHostRequest({
         action: "openFolder",
@@ -364,7 +452,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           harvesterSettings: {
             ...DEFAULT_SETTINGS,
             ...(stored?.harvesterSettings || {}),
-            baseFolderFullPath: nativeRes.path
+            baseFolderFullPath: nativeRes.path,
+            syncedHandleName: String(msg.folderName || ""),
+            needsFolderHandleSync: false
           }
         });
       }
@@ -377,19 +467,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "pickFolderViaNative") {
     (async () => {
       const stored = await chrome.storage.local.get(["harvesterSettings"]);
+      const prevSettings = stored?.harvesterSettings || {};
       const initialDir =
         (msg.initialDir || "").trim() ||
-        (stored?.harvesterSettings?.baseFolderFullPath || DEFAULT_SETTINGS.baseFolderFullPath);
+        (prevSettings.baseFolderFullPath || "").trim();
       const nativeRes = await sendNativeHostRequest({
         action: "pickFolderDialog",
         initialDir: String(initialDir)
       });
       if (nativeRes && nativeRes.ok && nativeRes.path) {
+        const pickedPath = String(nativeRes.path).trim();
+        const pickedLeaf =
+          pickedPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const syncedName = String(prevSettings.syncedHandleName || "").trim();
+        const prevPath = String(prevSettings.baseFolderFullPath || "").trim();
+        const needsResync =
+          !syncedName ||
+          pickedLeaf.toLowerCase() !== syncedName.toLowerCase() ||
+          Boolean(prevPath && prevPath.toLowerCase() !== pickedPath.toLowerCase());
+
         await chrome.storage.local.set({
           harvesterSettings: {
             ...DEFAULT_SETTINGS,
-            ...(stored?.harvesterSettings || {}),
-            baseFolderFullPath: nativeRes.path
+            ...prevSettings,
+            baseFolderFullPath: pickedPath,
+            needsFolderHandleSync: needsResync
           }
         });
       }
@@ -405,7 +507,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         msg.blobUrl,
         msg.filename || "Manga.cbz",
         "uniquify",
-        60000
+        180000
       );
       if (res.ok && typeof res.downloadId === "number") {
         await setLastDownloadId(res.downloadId);
@@ -439,18 +541,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Фоллбэк: открытие папки в Проводнике Windows
   if (msg.action === "openDownloadsFolder") {
     (async () => {
-      const lastId = await getLastDownloadId();
-      if (lastId !== null) {
-        chrome.downloads.search({ id: lastId }, (items) => {
-          if (items && items.length > 0 && items[0].exists !== false) {
-            chrome.downloads.show(lastId);
-            sendResponse({ ok: true, mode: "show_item" });
-          } else {
-            chrome.downloads.showDefaultFolder();
-            sendResponse({ ok: true, mode: "default_folder" });
-          }
-        });
-        return;
+      if (msg.preferShowLastFile !== false) {
+        const lastId = await getLastDownloadId();
+        if (lastId !== null) {
+          chrome.downloads.search({ id: lastId }, (items) => {
+            if (items && items.length > 0 && items[0].exists !== false) {
+              chrome.downloads.show(lastId);
+              sendResponse({ ok: true, mode: "show_item" });
+            } else {
+              chrome.downloads.showDefaultFolder();
+              sendResponse({ ok: true, mode: "default_folder" });
+            }
+          });
+          return;
+        }
       }
 
       chrome.downloads.showDefaultFolder();

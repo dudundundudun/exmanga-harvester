@@ -205,8 +205,34 @@
     }
   }
 
+  function extractPathLeafName(fullPath) {
+    return (
+      String(fullPath || "")
+        .trim()
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .filter(Boolean)
+        .pop() || ""
+    );
+  }
+
   async function querySavedDirPermissionStatus() {
+    let hs = {};
+    try {
+      const res = await safeStorageGet(["harvesterSettings"]);
+      hs = res?.harvesterSettings || {};
+    } catch {
+      hs = {};
+    }
     const existing = await getSavedRootDirHandle();
+    if (hs.needsFolderHandleSync) {
+      return {
+        state: "resync_needed",
+        name: extractPathLeafName(hs.baseFolderFullPath) || existing?.name || "Новая папка",
+        handle: existing || null,
+        needsFolderHandleSync: true
+      };
+    }
     if (!existing) return { state: "missing", name: "", handle: null };
     try {
       const perm = await existing.queryPermission({ mode: "readwrite" });
@@ -254,6 +280,88 @@
       }
       throw err;
     }
+  }
+
+  async function autoResolveBaseFolderPath(dirHandle) {
+    if (!dirHandle || !dirHandle.name) return null;
+    const markerName = `.mhs_locate_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.tmp`;
+    let created = false;
+    try {
+      const fh = await dirHandle.getFileHandle(markerName, { create: true });
+      const w = await fh.createWritable();
+      await w.write("mhs");
+      await w.close();
+      created = true;
+      const res = await safeRuntimeMessage({
+        action: "locateFolderViaNative",
+        folderName: dirHandle.name,
+        markerFile: markerName
+      });
+      if (res && res.ok && res.path) {
+        return res.path;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (created) {
+        try {
+          await dirHandle.removeEntry(markerName);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+  }
+
+  async function ensureExplorerPathSyncedForHandle(dirHandle, forceResolve = false) {
+    if (!dirHandle || !dirHandle.name) return null;
+    let cur = {};
+    try {
+      const res = await safeStorageGet(["harvesterSettings"]);
+      cur = res?.harvesterSettings || {};
+    } catch {
+      cur = {};
+    }
+    const currentPath = String(cur.baseFolderFullPath || "").trim();
+    const currentLeaf = extractPathLeafName(currentPath);
+    const handleName = String(dirHandle.name || "").trim();
+
+    if (
+      !forceResolve &&
+      currentPath &&
+      currentLeaf.toLowerCase() === handleName.toLowerCase() &&
+      (!cur.syncedHandleName || cur.syncedHandleName === handleName) &&
+      !cur.needsFolderHandleSync
+    ) {
+      return currentPath;
+    }
+
+    const resolved = await autoResolveBaseFolderPath(dirHandle);
+    let latest = cur;
+    try {
+      const resLatest = await safeStorageGet(["harvesterSettings"]);
+      latest = resLatest?.harvesterSettings || cur;
+    } catch {
+      latest = cur;
+    }
+
+    const latestPath = String(latest.baseFolderFullPath || "").trim();
+    const latestLeaf = extractPathLeafName(latestPath);
+    const nextPath =
+      resolved ||
+      (latestLeaf.toLowerCase() === handleName.toLowerCase() ? latestPath : "");
+
+    await safeStorageSet({
+      harvesterSettings: {
+        ...latest,
+        baseFolderFullPath: nextPath,
+        syncedHandleName: handleName,
+        needsFolderHandleSync: false
+      }
+    });
+
+    return nextPath || null;
   }
 
   async function getOrCreateSubfolderHandle(rootHandle, relativeFolderPath) {
@@ -482,6 +590,7 @@
     lastMangaDirHandle: null,
     lastMatchedSubpath: "",
     lastSaveMode: "folder",
+    lastSavedViaDownloadsApi: false,
     folderPermission: "missing",
     existingStatus: "none",
     existingCount: 0
@@ -607,11 +716,12 @@
     imgKey,
     currentInfo,
     settings,
+    quotaState,
     updateStatus
   }) {
     let info = { ...currentInfo };
     const maxRetries = Math.max(0, Number(settings.maxRetries ?? 3));
-    let forceCompressedFallback = false;
+    let forceCompressedFallback = Boolean(quotaState && quotaState.quotaExhaustedForRun);
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (state.cancelled || instanceAborted) {
@@ -642,13 +752,21 @@
         };
       }
 
-      if (useOriginal && info.imgUrl && settings.fallbackOriginal !== false) {
-        updateStatus(
-          `Оригинал стр. ${pageNumber} недоступен (${resp?.error || "лимит"}). Авто-переход на сжатую копию...`
+      if (useOriginal && resp?.isQuotaOrLimit) {
+        if (quotaState) {
+          quotaState.quotaExhaustedForRun = true;
+        }
+        if (info.imgUrl && settings.fallbackOriginal !== false) {
+          updateStatus(
+            `Лимит GP/трафика для оригинала стр. ${pageNumber} (${resp?.error || "лимит"}). Переход на сжатую копию до конца загрузки...`
+          );
+          forceCompressedFallback = true;
+          attempt--;
+          continue;
+        }
+        throw new Error(
+          `Сбой скачивания оригинала страницы ${pageNumber}: ${resp?.error || "лимит GP/трафика"}`
         );
-        forceCompressedFallback = true;
-        attempt--;
-        continue;
       }
 
       if (attempt < maxRetries && info.nlToken && imgKey) {
@@ -662,10 +780,10 @@
           if (nlRes.ok) {
             const nlHtml = await nlRes.text();
             const refreshed = parseFullReaderDocument(nlHtml);
-            if (refreshed.imgUrl) {
+            if (refreshed.imgUrl || refreshed.fullImgUrl) {
               info = {
                 ...info,
-                imgUrl: refreshed.imgUrl,
+                imgUrl: refreshed.imgUrl || info.imgUrl,
                 fullImgUrl: refreshed.fullImgUrl || info.fullImgUrl,
                 nlToken: refreshed.nlToken || info.nlToken,
                 nextPage: refreshed.nextPage || info.nextPage,
@@ -680,6 +798,13 @@
       } else if (attempt < maxRetries) {
         updateStatus(`Повтор скачивания стр. ${pageNumber} (${attempt + 1}/${maxRetries})...`);
         await sleep(900 + Math.floor(Math.random() * 300));
+      } else if (useOriginal && info.imgUrl && settings.fallbackOriginal !== false) {
+        updateStatus(
+          `Оригинал стр. ${pageNumber} недоступен после ${maxRetries} попыток (${resp?.error || "ошибка"}). Переход на сжатую копию...`
+        );
+        forceCompressedFallback = true;
+        attempt = -1;
+        continue;
       } else {
         throw new Error(`Сбой скачивания страницы ${pageNumber}: ${resp?.error || "нет ответа"}`);
       }
@@ -694,7 +819,7 @@
 
   async function saveArchiveToDisk(collectedFiles, meta, settings, archiveFileName, rootHandle = null) {
     const isCbz = settings.saveMode === "cbz";
-    const filesToPack = [...collectedFiles];
+    const filesToPack = collectedFiles.splice(0, collectedFiles.length);
     if (settings.includeComicInfo !== false) {
       filesToPack.push({
         name: "ComicInfo.xml",
@@ -706,6 +831,12 @@
       filesToPack,
       isCbz ? "application/vnd.comicbook+zip" : "application/zip"
     );
+
+    // Освобождаем ссылки на сырые байты страниц сразу после сборки Blob, до записи на диск
+    for (let i = 0; i < filesToPack.length; i++) {
+      filesToPack[i].data = null;
+    }
+    filesToPack.length = 0;
 
     const activeRoot = rootHandle || state.rootDirHandle;
     const rootName = activeRoot?.name ? sanitizeName(activeRoot.name, 95) : "";
@@ -719,7 +850,12 @@
           const writable = await fileHandle.createWritable();
           await writable.write(zipBlob);
           await writable.close();
-          return { savedInRootDir: true, dirName: activeRoot.name };
+          state.lastSavedViaDownloadsApi = false;
+          return {
+            savedInRootDir: true,
+            savedViaDownloadsApi: false,
+            dirName: activeRoot.name
+          };
         }
       } catch {
         // ignore and fallback
@@ -728,24 +864,42 @@
 
     const blobUrl = URL.createObjectURL(zipBlob);
     const dlRelPath = isRootDownloadsItself ? archiveFileName : `${rootName}/${archiveFileName}`;
+    let downloadAlreadyCreated = false;
     try {
       const dlResp = await safeRuntimeMessage({
         action: "downloadArchiveBlobUrl",
         blobUrl,
         filename: dlRelPath
       });
+      if (dlResp && (dlResp.downloadStarted || typeof dlResp.downloadId === "number")) {
+        downloadAlreadyCreated = true;
+      }
       if (dlResp && dlResp.ok) {
+        state.lastSavedViaDownloadsApi = true;
         if (typeof dlResp.downloadId === "number") {
           await saveDownloadedGalleryRecord(meta.gid, {
             explorerDownloadId: dlResp.downloadId,
-            archiveName: archiveFileName
+            archiveName: archiveFileName,
+            savedViaDownloadsApi: true,
+            savedInRootDir: !isRootDownloadsItself
           });
         }
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-        return { savedInRootDir: !isRootDownloadsItself, dirName: rootName || "Загрузки" };
+        setTimeout(() => URL.revokeObjectURL(blobUrl), dlResp.stillInProgress ? 300000 : 60000);
+        return {
+          savedInRootDir: !isRootDownloadsItself,
+          savedViaDownloadsApi: true,
+          dirName: rootName || "Загрузки"
+        };
       }
-    } catch {
-      // Fallback
+      if (downloadAlreadyCreated) {
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        throw new Error(dlResp?.error || "Сохранение архива прервано");
+      }
+    } catch (err) {
+      if (downloadAlreadyCreated) {
+        throw err;
+      }
+      // Fallback на <a download>, только если chrome.downloads.download не создал задачу
     }
 
     const a = document.createElement("a");
@@ -754,8 +908,9 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
+    state.lastSavedViaDownloadsApi = true;
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-    return { savedInRootDir: false, dirName: "Загрузки" };
+    return { savedInRootDir: false, savedViaDownloadsApi: true, dirName: "Загрузки" };
   }
 
   async function handleOpenDownloadedFolder() {
@@ -766,20 +921,19 @@
       const subPath =
         state.lastMatchedSubpath ||
         buildFolderPath(s.folderTemplate || "{title}", meta.gid, meta.title);
-
-      // 1. Сначала открываем реальную папку манги в Проводнике Windows через Native Messaging Helper
-      const nativeRes = await safeRuntimeMessage({
-        action: "openPathInNativeExplorer",
-        baseDir: s.baseFolderFullPath || "C:\\Users\\Alexey\\Pictures\\MANGA",
-        subPath: state.lastSaveMode === "folder" ? subPath : ""
-      });
-      if (nativeRes && nativeRes.ok) {
-        return;
-      }
-
-      // 2. Если был скачан архив через chrome.downloads — пробуем показать его
       const cachedRecord = await getDownloadedGalleryRecord(meta.gid);
-      if (cachedRecord && typeof cachedRecord.explorerDownloadId === "number") {
+      const isArchiveMode = state.lastSaveMode === "cbz" || state.lastSaveMode === "zip";
+      const archiveSavedViaDownloads =
+        isArchiveMode &&
+        (state.lastSavedViaDownloadsApi ||
+          Boolean(
+            cachedRecord &&
+              cachedRecord.savedViaDownloadsApi !== false &&
+              typeof cachedRecord.explorerDownloadId === "number"
+          ));
+
+      // 1. Если архив (.cbz/.zip) был скачан через chrome.downloads — сначала показываем именно его
+      if (archiveSavedViaDownloads && cachedRecord && typeof cachedRecord.explorerDownloadId === "number") {
         const showRes = await safeRuntimeMessage({
           action: "showDownloadIdInExplorer",
           downloadId: cachedRecord.explorerDownloadId
@@ -789,17 +943,54 @@
         }
       }
 
-      // 3. Понятная подсказка, если локальный помощник ещё не зарегистрирован
+      // 2. Открываем реальную папку манги в Проводнике Windows через Native Messaging Helper
+      let baseDir = String(s.baseFolderFullPath || "").trim();
+      if (!baseDir && state.rootDirHandle && !(isArchiveMode && state.lastSavedViaDownloadsApi)) {
+        const resolved = await ensureExplorerPathSyncedForHandle(state.rootDirHandle, false);
+        if (resolved) baseDir = resolved;
+      }
+
+      let nativeRes = null;
+      if (baseDir && !(isArchiveMode && state.lastSavedViaDownloadsApi)) {
+        nativeRes = await safeRuntimeMessage({
+          action: "openPathInNativeExplorer",
+          baseDir,
+          subPath: state.lastSaveMode === "folder" ? subPath : ""
+        });
+        if (nativeRes && nativeRes.ok) {
+          return;
+        }
+      }
+
+      // 3. Если есть привязанный downloadId — пробуем показать его в Проводнике
+      if (
+        !archiveSavedViaDownloads &&
+        cachedRecord &&
+        typeof cachedRecord.explorerDownloadId === "number"
+      ) {
+        const showRes = await safeRuntimeMessage({
+          action: "showDownloadIdInExplorer",
+          downloadId: cachedRecord.explorerDownloadId
+        });
+        if (showRes && showRes.ok) {
+          return;
+        }
+      }
+
+      // 4. Понятная подсказка, если помощник не установлен или путь не задан, с обязательным фоллбэком на Загрузки
       if (nativeRes && nativeRes.notInstalled) {
         syncUI(
-          "Чтобы открывать папку MANGA напрямую в Проводнике, 1 раз запустите native_host\\install_explorer_helper.bat внутри папки расширения."
+          "Помощник Проводника не установлен — открываю Загрузки. Для прямого открытия папки 1 раз запустите native_host\\install_explorer_helper.bat."
         );
-        return;
+      } else if (!baseDir && state.lastSaveMode === "folder") {
+        syncUI(
+          "Полный путь папки не определён — открываю Загрузки. Выберите папку через «📁 Куда» или укажите путь в окне расширения."
+        );
       }
 
       await safeRuntimeMessage({
         action: "openDownloadsFolder",
-        preferShowLastFile: true
+        preferShowLastFile: isArchiveMode
       });
     } catch (err) {
       syncUI(err.message || String(err));
@@ -849,8 +1040,10 @@
     }
     state.lastSaveMode = settings.saveMode;
 
+    const prevSettings = stored.harvesterSettings || {};
     await safeStorageSet({
       harvesterSettings: {
+        ...prevSettings,
         saveMode: settings.saveMode,
         quality: settings.quality,
         delayMs: settings.delayMs,
@@ -878,23 +1071,39 @@
 
     if (settings.saveMode === "folder") {
       try {
-        rootHandle = rootHandle || (await ensureBaseDirectoryHandle(false));
+        const forceNewFromSync =
+          Boolean(settings.needsFolderHandleSync) || state.folderPermission === "resync_needed";
+        if (preAcquiredRootDirHandle) {
+          rootHandle = preAcquiredRootDirHandle;
+        } else {
+          rootHandle =
+            (forceNewFromSync ? null : rootHandle) ||
+            (await ensureBaseDirectoryHandle(forceNewFromSync));
+        }
         state.rootDirHandle = rootHandle;
         state.folderPermission = "granted";
         rootDirName = rootHandle.name || "Выбранная папка";
         updateFolderBtnLabel(rootDirName, "granted");
+
+        const syncedPath = await ensureExplorerPathSyncedForHandle(rootHandle, forceNewFromSync);
+        if (syncedPath) {
+          settings.baseFolderFullPath = syncedPath;
+        }
+        settings.needsFolderHandleSync = false;
       } catch (err) {
         if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
           highlightButton(
             uiEls?.pickDirBtn,
             "Браузер требует 1 клик на самой странице для доступа к папке — нажмите подсвеченную кнопку «📁 Куда» или «Скачать» на панели страницы."
           );
-        } else {
+        } else if (err && err.name === "AbortError") {
           syncUI("Выбор папки отменён пользователем.");
+        } else {
+          syncUI(`Ошибка доступа к папке: ${err?.message || String(err)}`);
         }
         return;
       }
-    } else if (!rootHandle) {
+    } else if (!rootHandle && !settings.needsFolderHandleSync) {
       const saved = await getSavedRootDirHandle();
       if (saved) {
         try {
@@ -1004,6 +1213,7 @@
 
     async function flushArchiveVolume(isFinalPart) {
       if (collectedFiles.length === 0) return null;
+      const pagesInVolume = collectedFiles.length;
       const ext = settings.saveMode === "cbz" ? "cbz" : "zip";
       const rangeSuffix =
         startPage === 1 && endPage === meta.totalPages ? "" : `_p${startPage}-${endPage}`;
@@ -1012,8 +1222,9 @@
       const archiveName = `${meta.title}${rangeSuffix}${partSuffix}.${ext}`;
 
       syncUI(
-        `Упаковка тома ${savedPartCount + 1} (${collectedFiles.length} стр.) в ${ext.toUpperCase()}...`
+        `Упаковка тома ${savedPartCount + 1} (${pagesInVolume} стр.) в ${ext.toUpperCase()}...`
       );
+      collectedBytes = 0;
       const saveRes = await saveArchiveToDisk(
         collectedFiles,
         meta,
@@ -1021,12 +1232,12 @@
         archiveName,
         rootHandle
       );
-      totalPackedPages += collectedFiles.length;
+      totalPackedPages += pagesInVolume;
       savedPartCount += 1;
-      collectedFiles.length = 0;
-      collectedBytes = 0;
       return { archiveName, saveRes };
     }
+
+    const quotaState = { quotaExhaustedForRun: false };
 
     try {
       let gid = meta.gid;
@@ -1089,6 +1300,7 @@
           imgKey: currentImgKey,
           currentInfo,
           settings,
+          quotaState,
           updateStatus: (txt) => syncUI(txt)
         });
         currentInfo = info;
@@ -1185,7 +1397,9 @@
         const finalFlush = await flushArchiveVolume(true);
         if (finalFlush || savedPartCount > 0) {
           const lastArchiveName = finalFlush ? finalFlush.archiveName : `${meta.title}.${settings.saveMode}`;
-          const lastSaveRes = finalFlush ? finalFlush.saveRes : { savedInRootDir: false, dirName: "Загрузки" };
+          const lastSaveRes = finalFlush
+            ? finalFlush.saveRes
+            : { savedInRootDir: false, savedViaDownloadsApi: true, dirName: "Загрузки" };
           state.existingStatus = "complete_archive";
           state.existingCount = totalPackedPages;
           await saveDownloadedGalleryRecord(meta.gid, {
@@ -1193,6 +1407,9 @@
             archiveName: lastArchiveName,
             pagesCount: totalPackedPages,
             totalPages: meta.totalPages,
+            savedViaDownloadsApi: Boolean(lastSaveRes.savedViaDownloadsApi),
+            savedInRootDir: Boolean(lastSaveRes.savedInRootDir),
+            ...(lastSaveRes.savedViaDownloadsApi ? {} : { explorerDownloadId: null }),
             complete: startPage === 1 && endPage === meta.totalPages
           });
           applyExistingBadgeUI();
@@ -1209,6 +1426,7 @@
         if (targetMangaDirHandle && settings.includeComicInfo !== false) {
           await writeComicInfoDirectly(targetMangaDirHandle, meta, true);
         }
+        state.lastSavedViaDownloadsApi = false;
         state.existingStatus = "complete_folder";
         state.existingCount = meta.totalPages;
         await saveDownloadedGalleryRecord(meta.gid, {
@@ -1216,6 +1434,8 @@
           folderName,
           pagesCount: totalToDownload,
           totalPages: meta.totalPages,
+          savedViaDownloadsApi: false,
+          explorerDownloadId: null,
           complete: startPage === 1 && endPage === meta.totalPages
         });
         applyExistingBadgeUI();
@@ -1231,11 +1451,12 @@
         collectedFiles.length > 0
       ) {
         try {
+          const rescuedPages = collectedFiles.length;
           const ext = settings.saveMode === "cbz" ? "cbz" : "zip";
           const partialName = `${meta.title}_partial_p${startPage}-${lastCompletedPage}.${ext}`;
           await saveArchiveToDisk(collectedFiles, meta, settings, partialName, rootHandle);
           syncUI(
-            `Остановлено (${err.message || String(err)}). Спасён частичный архив "${partialName}" (${collectedFiles.length} стр.)!`
+            `Остановлено (${err.message || String(err)}). Спасён частичный архив "${partialName}" (${rescuedPages} стр.)!`
           );
         } catch {
           syncUI(`Остановлено: ${err.message || String(err)}`);
@@ -1258,6 +1479,10 @@
     if (dirName && permState === "granted") {
       uiEls.pickDirBtn.textContent = `📁 Куда: ${dirName}`;
       uiEls.pickDirBtn.title = `Текущая базовая папка: ${dirName} (доступ активен). Нажмите, чтобы сменить.`;
+    } else if (permState === "resync_needed") {
+      uiEls.pickDirBtn.textContent = `🔓 Подтвердить новую папку: ${dirName || "Выбрать"}`;
+      uiEls.pickDirBtn.title =
+        "Путь папки изменён в окне расширения. Нажмите 1 раз прямо на странице, чтобы выдать браузеру доступ на запись в новую папку.";
     } else if (dirName) {
       uiEls.pickDirBtn.textContent = `🔓 Подтвердить папку: ${dirName}`;
       uiEls.pickDirBtn.title = `Нажмите 1 раз, чтобы подтвердить доступ к папке "${dirName}" и проверить наличие этой манги на диске.`;
@@ -1493,61 +1718,35 @@
     uiEls.modeSelect.addEventListener("change", saveInlineSelects);
     uiEls.qualitySelect.addEventListener("change", saveInlineSelects);
 
-    async function autoResolveBaseFolderPath(dirHandle) {
-      if (!dirHandle || !dirHandle.name) return null;
-      const markerName = `.mhs_locate_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.tmp`;
-      let created = false;
-      try {
-        const fh = await dirHandle.getFileHandle(markerName, { create: true });
-        const w = await fh.createWritable();
-        await w.write("mhs");
-        await w.close();
-        created = true;
-        const res = await safeRuntimeMessage({
-          action: "locateFolderViaNative",
-          folderName: dirHandle.name,
-          markerFile: markerName
-        });
-        if (res && res.ok && res.path) {
-          return res.path;
-        }
-        return null;
-      } catch {
-        return null;
-      } finally {
-        if (created) {
-          try {
-            await dirHandle.removeEntry(markerName);
-          } catch {
-            // ignore cleanup error
-          }
-        }
-      }
-    }
-
     uiEls.pickDirBtn.addEventListener("click", async () => {
       try {
         const forceNew =
-          state.folderPermission === "granted" || state.folderPermission === "missing";
+          state.folderPermission === "granted" ||
+          state.folderPermission === "missing" ||
+          state.folderPermission === "resync_needed";
         const handle = await ensureBaseDirectoryHandle(forceNew);
         state.rootDirHandle = handle;
         state.folderPermission = "granted";
         updateFolderBtnLabel(handle.name, "granted");
 
-        const resolvedFullPath = await autoResolveBaseFolderPath(handle);
+        const resolvedFullPath = await ensureExplorerPathSyncedForHandle(handle, true);
 
         const curSettingsRes = await safeStorageGet(["harvesterSettings"]);
         const tpl = curSettingsRes?.harvesterSettings?.folderTemplate || "{title}";
         await refreshExistingStatusOnPanel(tpl);
         if (state.existingStatus === "none") {
           if (resolvedFullPath) {
-            syncUI(`Базовая папка активна: "${resolvedFullPath}" (путь для Проводника определён автоматически).`);
+            syncUI(
+              `Базовая папка активна: "${resolvedFullPath}" (путь для Проводника определён автоматически).`
+            );
           } else {
             syncUI(`Базовая папка активна: "${handle.name}". Внутри неё создаётся "${meta.title}".`);
           }
         }
-      } catch {
-        // Пользователь закрыл окно выбора папки
+      } catch (err) {
+        if (err && err.name !== "AbortError") {
+          syncUI(`Не удалось выбрать папку: ${err.message || String(err)}`);
+        }
       }
     });
 
@@ -1561,12 +1760,17 @@
       let rootHandle = null;
       if (chosenMode === "folder") {
         try {
-          rootHandle = await ensureBaseDirectoryHandle(false);
+          const forceNew = state.folderPermission === "resync_needed";
+          rootHandle = await ensureBaseDirectoryHandle(forceNew);
           state.rootDirHandle = rootHandle;
           state.folderPermission = "granted";
           updateFolderBtnLabel(rootHandle.name, "granted");
-        } catch {
-          syncUI("Выбор папки отменён");
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            syncUI("Выбор папки отменён");
+          } else {
+            syncUI(`Не удалось выбрать папку: ${err?.message || String(err)}`);
+          }
           return;
         }
       }
@@ -1628,6 +1832,20 @@
       uiEls.folderPreview.textContent = `Папка манги: ${previewSubfolder}`;
       uiEls.folderPreview.title = previewSubfolder;
     }
+    if (ns.needsFolderHandleSync) {
+      state.folderPermission = "resync_needed";
+      updateFolderBtnLabel(
+        extractPathLeafName(ns.baseFolderFullPath) || "Новая папка",
+        "resync_needed"
+      );
+    } else if (
+      ns.syncedHandleName &&
+      state.rootDirHandle &&
+      state.folderPermission === "resync_needed"
+    ) {
+      state.folderPermission = "granted";
+      updateFolderBtnLabel(state.rootDirHandle.name || ns.syncedHandleName, "granted");
+    }
   };
 
   const onRuntimeMessage = (msg, sender, sendResponse) => {
@@ -1687,8 +1905,9 @@
     }
 
     if (msg.action === "openFolderFromPopup") {
-      handleOpenDownloadedFolder();
-      sendResponse({ ok: true });
+      handleOpenDownloadedFolder()
+        .then(() => sendResponse({ ok: true }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
       return true;
     }
 

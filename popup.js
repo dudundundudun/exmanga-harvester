@@ -24,6 +24,7 @@ const els = {
 };
 
 let activeTabId = null;
+let isSupportedGalleryTab = false;
 let initializedForGid = null;
 let lastFolderPermState = "missing";
 
@@ -33,7 +34,7 @@ async function loadSettings() {
   if (s.saveMode) els.saveMode.value = s.saveMode === "picker" ? "folder" : s.saveMode;
   if (s.folderTemplate) els.folderTemplate.value = s.folderTemplate;
   if (els.baseFolderFullPath) {
-    els.baseFolderFullPath.value = s.baseFolderFullPath || "C:\\Users\\Alexey\\Pictures\\MANGA";
+    els.baseFolderFullPath.value = s.baseFolderFullPath || "";
   }
   if (s.quality) els.quality.value = s.quality;
   if (s.fileTemplate) els.fileTemplate.value = s.fileTemplate;
@@ -41,18 +42,30 @@ async function loadSettings() {
   if (s.maxRetries !== undefined) els.maxRetries.value = s.maxRetries;
   els.smartResume.checked = s.smartResume !== false;
   els.includeComicInfo.checked = s.includeComicInfo !== false;
+  if (s.needsFolderHandleSync) {
+    lastFolderPermState = "resync_needed";
+    updatePermissionBanner();
+  }
 }
 
 async function saveSettings() {
   const existingRes = await chrome.storage.local.get(["harvesterSettings"]);
   const existing = existingRes?.harvesterSettings || {};
+  const prevPath = String(existing.baseFolderFullPath || "").trim();
+  const nextPath = els.baseFolderFullPath ? els.baseFolderFullPath.value.trim() : prevPath;
+  const nextLeaf = nextPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
+  const syncedName = String(existing.syncedHandleName || "").trim();
+  const changedFolder =
+    Boolean(nextPath) &&
+    nextPath.toLowerCase() !== prevPath.toLowerCase() &&
+    (!syncedName || nextLeaf.toLowerCase() !== syncedName.toLowerCase() || Boolean(prevPath));
+
   const settings = {
     ...existing,
     saveMode: els.saveMode.value,
     folderTemplate: els.folderTemplate.value,
-    baseFolderFullPath: els.baseFolderFullPath
-      ? els.baseFolderFullPath.value.trim() || "C:\\Users\\Alexey\\Pictures\\MANGA"
-      : existing.baseFolderFullPath || "C:\\Users\\Alexey\\Pictures\\MANGA",
+    baseFolderFullPath: nextPath,
+    needsFolderHandleSync: changedFolder ? true : Boolean(existing.needsFolderHandleSync),
     quality: els.quality.value,
     fileTemplate: els.fileTemplate.value,
     delayMs: Math.max(1050, Number(els.delayMs.value || 1200)),
@@ -60,6 +73,9 @@ async function saveSettings() {
     smartResume: Boolean(els.smartResume.checked),
     includeComicInfo: Boolean(els.includeComicInfo.checked)
   };
+  if (changedFolder) {
+    lastFolderPermState = "resync_needed";
+  }
   await chrome.storage.local.set({ harvesterSettings: settings });
   return settings;
 }
@@ -91,11 +107,26 @@ if (els.btnBrowseBasePath) {
       },
       (resp) => {
         els.btnBrowseBasePath.disabled = false;
+        if (chrome.runtime.lastError) {
+          els.statusText.textContent = `Ошибка помощника: ${chrome.runtime.lastError.message}`;
+          return;
+        }
         if (resp && resp.ok && resp.path && els.baseFolderFullPath) {
           els.baseFolderFullPath.value = resp.path;
-          els.statusText.textContent = `Путь обновлён: ${resp.path}`;
+          lastFolderPermState = "resync_needed";
+          updatePermissionBanner();
+          els.statusText.textContent = `Путь Проводника: ${resp.path} (подтвердите папку на странице)`;
+          if (activeTabId && isSupportedGalleryTab) {
+            chrome.tabs.sendMessage(activeTabId, { action: "focusPickDirFromPopup" }, () => {
+              void chrome.runtime.lastError;
+            });
+          }
         } else if (resp && resp.notInstalled) {
           els.statusText.textContent = "Запустите native_host\\install_explorer_helper.bat 1 раз";
+        } else if (resp && resp.error) {
+          els.statusText.textContent = `Ошибка выбора папки: ${resp.error}`;
+        } else if (resp && resp.cancelled) {
+          els.statusText.textContent = "Выбор папки отменён";
         }
       }
     );
@@ -110,7 +141,10 @@ function updatePermissionBanner() {
     return;
   }
   els.permBanner.classList.add("visible");
-  if (lastFolderPermState === "prompt") {
+  if (lastFolderPermState === "resync_needed") {
+    els.permBanner.textContent =
+      "Путь Проводника изменён! Чтобы файлы сохранялись в новую папку, нажмите «🔓 Подтвердить новую папку» или «Скачать» на панели страницы (1 клик).";
+  } else if (lastFolderPermState === "prompt") {
     els.permBanner.textContent =
       "Для записи в папку после перезапуска браузера нажмите кнопку «🔓 Подтвердить папку» или «Скачать» прямо на панели страницы (1 клик).";
   } else {
@@ -121,16 +155,23 @@ function updatePermissionBanner() {
 
 async function pollTabStatus() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) return;
+  if (!tab || !tab.id) {
+    activeTabId = null;
+    isSupportedGalleryTab = false;
+    return;
+  }
   activeTabId = tab.id;
 
   chrome.tabs.sendMessage(activeTabId, { action: "getPageStatus" }, (resp) => {
     if (chrome.runtime.lastError || !resp || !resp.supported) {
+      isSupportedGalleryTab = false;
       els.btnStart.disabled = true;
       els.btnPause.disabled = true;
       els.btnCancel.disabled = true;
       return;
     }
+
+    isSupportedGalleryTab = true;
 
     const meta = resp.meta;
     lastFolderPermState = resp.folderPermission || "missing";
@@ -216,16 +257,44 @@ els.btnCancel.addEventListener("click", () => {
 
 els.btnOpenFolder.addEventListener("click", async () => {
   const settings = await saveSettings();
-  if (activeTabId) {
-    chrome.tabs.sendMessage(activeTabId, { action: "openFolderFromPopup" }, () => {
+  const preferShowLastFile = els.saveMode.value === "cbz" || els.saveMode.value === "zip";
+
+  const fallbackOpenFromBackground = () => {
+    chrome.runtime.sendMessage(
+      {
+        action: "openPathInNativeExplorer",
+        baseDir: settings.baseFolderFullPath || "",
+        subPath: ""
+      },
+      (nativeResp) => {
+        if (!chrome.runtime.lastError && nativeResp && nativeResp.ok) {
+          window.close();
+          return;
+        }
+        chrome.runtime.sendMessage(
+          {
+            action: "openDownloadsFolder",
+            preferShowLastFile
+          },
+          () => {
+            void chrome.runtime.lastError;
+            window.close();
+          }
+        );
+      }
+    );
+  };
+
+  if (activeTabId && isSupportedGalleryTab) {
+    chrome.tabs.sendMessage(activeTabId, { action: "openFolderFromPopup" }, (resp) => {
+      if (chrome.runtime.lastError || !resp || !resp.ok) {
+        fallbackOpenFromBackground();
+        return;
+      }
       window.close();
     });
   } else {
-    chrome.runtime.sendMessage({
-      action: "openPathInNativeExplorer",
-      baseDir: settings.baseFolderFullPath,
-      subPath: ""
-    });
+    fallbackOpenFromBackground();
   }
 });
 

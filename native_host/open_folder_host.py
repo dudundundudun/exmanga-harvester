@@ -44,9 +44,10 @@ def send_message(payload):
 
 
 def resolve_safe_target(base_dir, sub_path):
-    base_abs = os.path.abspath(str(base_dir or "").strip())
-    if not base_abs:
+    raw_base = str(base_dir or "").strip()
+    if not raw_base:
         return None, "Base directory path is empty"
+    base_abs = os.path.abspath(raw_base)
 
     target = base_abs
     if sub_path:
@@ -152,6 +153,8 @@ def locate_folder_by_marker(folder_name, marker_file, hint_roots=None):
 
 
 def pick_folder_dialog(initial_dir=""):
+    init = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.path.expanduser("~")
+    tk_err = None
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -162,16 +165,54 @@ def pick_folder_dialog(initial_dir=""):
             root.attributes("-topmost", True)
         except Exception:
             pass
-        init = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.path.expanduser("~")
         selected = filedialog.askdirectory(
             title="Выберите базовую папку для манги",
             initialdir=init,
             mustexist=True,
         )
         root.destroy()
-        return os.path.normpath(selected) if selected else ""
-    except Exception:
-        return ""
+        return (os.path.normpath(selected) if selected else ""), None
+    except Exception as exc:
+        tk_err = exc
+
+    if os.name == "nt":
+        try:
+            ps_script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$d.Description = 'Выберите базовую папку для манги'; "
+                "$d.SelectedPath = $env:MHS_INIT_DIR; "
+                "$res = $d.ShowDialog(); "
+                "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { "
+                "Write-Output $d.SelectedPath }"
+            )
+            env = os.environ.copy()
+            env["MHS_INIT_DIR"] = init
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    ps_script,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=120,
+            )
+            if proc.returncode == 0:
+                out = (proc.stdout or "").strip()
+                return (os.path.normpath(out) if out else ""), None
+            err_out = (proc.stderr or "").strip()
+            return "", f"Не удалось открыть диалог выбора папки: {err_out or tk_err}"
+        except Exception as ps_exc:
+            return "", f"Не удалось открыть диалог выбора папки: {ps_exc}"
+
+    return "", f"Не удалось открыть диалог выбора папки: {tk_err}"
 
 
 def main():
@@ -215,8 +256,10 @@ def main():
             return
 
         if action == "pickFolderDialog":
-            picked = pick_folder_dialog(msg.get("initialDir") or "")
-            if picked:
+            picked, err = pick_folder_dialog(msg.get("initialDir") or "")
+            if err:
+                send_message({"ok": False, "error": err})
+            elif picked:
                 send_message({"ok": True, "path": picked})
             else:
                 send_message({"ok": False, "cancelled": True})
