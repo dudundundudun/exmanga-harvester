@@ -1,11 +1,16 @@
-# ExManga Harvester Studio v2.2 (Manifest V3)
+# ExManga Harvester Studio v2.3 (Manifest V3)
 
-Расширение для браузеров на базе Chromium (Google Chrome, Brave, Edge, Vivaldi, Яндекс.Браузер) для автоматического пакетного скачивания манги и галерей с **ExHentai** (`exhentai.org`) и **E-Hentai** (`e-hentai.org`) напрямую в одноимённую папку на диске или в готовый архив `.CBZ` / `.ZIP`.
+Расширение для браузеров на базе Chromium (Google Chrome, Brave, Edge, Vivaldi, Яндекс.Браузер) для автоматического пакетного скачивания манги и галерей с **ExHentai** (`exhentai.org`), **E-Hentai** (`e-hentai.org`) и **MangaDex** (`mangadex.org`) напрямую в папку на диске или в готовый архив `.CBZ` / `.ZIP`.
 
 > **Краткое описание для поля About на GitHub:**
-> `Manifest V3 Chrome extension for batch downloading galleries from ExHentai & E-Hentai into named folders (with duplicate detection, Smart Resume, Windows Explorer helper & no "Save As" popups) or volume-split .CBZ / .ZIP archives with ComicInfo.xml, partial recovery, and automatic GP/509 & H@H mirror fallback.`
+> `Manifest V3 Chrome extension for batch downloading manga & galleries from ExHentai, E-Hentai & MangaDex (chapters + title batch downloader) into named folders (with duplicate detection, Smart Resume, Windows Explorer helper & no "Save As" popups) or volume-split .CBZ / .ZIP archives with ComicInfo.xml.`
 
-## Что нового в версии 2.2
+## Что нового в версии 2.3
+
+* **Полная поддержка MangaDex (`mangadex.org`):**
+  * **Страница главы (`/chapter/<uuid>`):** встроенная панель прямо в шапке читалки для скачивания главы (Data Saver или Full оригинал) в папку `<Название манги>/Vol. X Ch. Y - <Название главы>/` или в `.CBZ`/`.ZIP` внутри папки манги.
+  * **Страница манги (`/title/<uuid>`):** список всех глав с фильтром по языку, выбором диапазона, кнопками «Все / Нескачанные / Снять», выделением через `Shift + клик`, проверкой уже скачанных глав на диске и пакетным скачиванием выбранных глав.
+  * **Поддержка SPA-навигации:** панель автоматически появляется, обновляется и переподключается при переходах внутри MangaDex без перезагрузки страницы.
 
 * **Прямое открытие папки манги в Проводнике Windows:** кнопка **«📂 Открыть папку»** открывает созданную подпапку конкретной манги (или выбранный `.CBZ` / `.ZIP` архив) в обычном Проводнике Windows через локальный помощник (`native_host`). Путь базовой папки определяется автоматически при выборе папки на странице и синхронизируется с окном настроек (Popup), а если помощник не установлен — открывается папка «Загрузки».
 
@@ -53,8 +58,9 @@
 
 | Файл | Назначение |
 | ----- | ----- |
-| `manifest.json` | Конфигурация расширения Chrome Manifest V3 (`v2.2.0`) |
-| `content.js` | Встроенная панель управления, детектор дубликатов, `Smart Resume`, клиент `api.php` с таймаутами и джиттером, спасение частичных архивов |
+| `manifest.json` | Конфигурация расширения Chrome Manifest V3 (`v2.3.0`) |
+| `content.js` | Встроенная панель управления, детектор дубликатов, `Smart Resume`, SPA-наблюдатель и загрузчики ExHentai / MangaDex |
+| `mangadex.js` | Клиент MangaDex API v5 (`api.mangadex.org`, `@Home`), парсер маршрутов `/chapter/*` и `/title/*`, сортировка и форматирование глав |
 | `parser.js` | Парсер метаданных, тегов, пагинации и страниц ридера ExHentai / E-Hentai |
 | `zip_builder.js` | Упаковщик `PKZIP` (`STORE` + `CRC32` + UTF-8) и генератор `ComicInfo.xml` |
 | `background.js` | Фоновый Service Worker для загрузки байтов с таймаутами, проверки лимитов GP/509, общения с `native_host` и `chrome.downloads` |
