@@ -1,5 +1,5 @@
 (() => {
-  // === ExManga Harvester Studio v2.2.2 — Парсер метаданных, пагинации и страниц ридера ===
+  // === ExManga Harvester Studio v2.3.0 — Парсер метаданных, пагинации и страниц ридера ===
 
   function sanitizeName(str, maxLen = 95) {
     let clean = (str || "Manga")
@@ -185,7 +185,14 @@
 
   function decodeHtmlEntities(str) {
     if (!str) return "";
-    return str.replace(/&amp;/g, "&");
+    return String(str)
+      .replace(/&amp;/g, "&")
+      .replace(/&#38;/g, "&")
+      .replace(/&#x26;/gi, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">");
   }
 
   function parseReaderFragments(i3Html, i6Html, i7Html = "", nHtml = "") {
@@ -258,7 +265,11 @@
     for (const a of links) {
       const href = a.getAttribute("href") || a.href || "";
       if (re.test(href)) {
-        return new URL(href, window.location.origin).href;
+        try {
+          return new URL(href, window.location.origin).href;
+        } catch {
+          // ignore malformed href
+        }
       }
     }
     return null;

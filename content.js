@@ -5,10 +5,13 @@
 
   const ZIP = globalThis.MHS_ZIP;
   const PARSER = globalThis.MHS_PARSER;
+  const MD = globalThis.MHS_MANGADEX || null;
   if (!ZIP || !PARSER) {
     console.error("[ExManga Harvester] Не загружены модули zip_builder.js / parser.js");
     return;
   }
+
+  const isMangaDex = Boolean(MD && MD.isMangaDexHost(window.location.hostname));
 
   const { buildZipBlob, buildComicInfoXml } = ZIP;
   const {
@@ -253,10 +256,21 @@
       hs = {};
     }
     const existing = await getSavedRootDirHandle();
-    if (hs.needsFolderHandleSync) {
+    const originSync = hs.syncedHandlesByOrigin?.[window.location.origin] || null;
+    const targetFullPath = String(hs.baseFolderFullPath || "").trim();
+    const targetLeaf = extractPathLeafName(targetFullPath);
+
+    const originNeedsResync =
+      Boolean(targetFullPath) &&
+      Boolean(existing) &&
+      (originSync?.basePath
+        ? originSync.basePath.toLowerCase() !== targetFullPath.toLowerCase()
+        : Boolean(targetLeaf && existing.name && existing.name.toLowerCase() !== targetLeaf.toLowerCase()));
+
+    if (hs.needsFolderHandleSync || originNeedsResync) {
       return {
         state: "resync_needed",
-        name: extractPathLeafName(hs.baseFolderFullPath) || existing?.name || "Новая папка",
+        name: targetLeaf || existing?.name || "Новая папка",
         handle: existing || null,
         needsFolderHandleSync: true
       };
@@ -383,11 +397,23 @@
       resolved ||
       (latestLeaf.toLowerCase() === handleName.toLowerCase() ? latestPath : "");
 
+    const prevOriginMap =
+      latest.syncedHandlesByOrigin && typeof latest.syncedHandlesByOrigin === "object"
+        ? latest.syncedHandlesByOrigin
+        : {};
+
     await safeStorageSet({
       harvesterSettings: {
         ...latest,
         baseFolderFullPath: nextPath,
         syncedHandleName: handleName,
+        syncedHandlesByOrigin: {
+          ...prevOriginMap,
+          [window.location.origin]: {
+            handleName,
+            basePath: nextPath
+          }
+        },
         needsFolderHandleSync: false
       }
     });
@@ -410,7 +436,13 @@
     return current;
   }
 
-  async function findExistingMangaSubfolderHandle(rootHandle, relativeFolderPath, gid, cleanTitle) {
+  async function findExistingMangaSubfolderHandle(
+    rootHandle,
+    relativeFolderPath,
+    gid,
+    cleanTitle,
+    allowExFallbacks = true
+  ) {
     if (!rootHandle) return null;
     const parts = String(relativeFolderPath || "Manga")
       .replace(/\\/g, "/")
@@ -427,6 +459,10 @@
       return { handle: current, matchedPath: parts.join("/") };
     } catch {
       // проверим альтернативные шаблоны
+    }
+
+    if (!allowExFallbacks) {
+      return null;
     }
 
     const candidates = [
@@ -452,6 +488,15 @@
     return null;
   }
 
+  function countPagesInRange(pagesMap, startPage, endPage) {
+    if (!pagesMap || pagesMap.size === 0) return 0;
+    let count = 0;
+    for (let p = startPage; p <= endPage; p++) {
+      if (pagesMap.has(p)) count++;
+    }
+    return count;
+  }
+
   async function scanExistingPagePrefixes(dirHandle) {
     const existingByPage = new Map();
     if (!dirHandle || typeof dirHandle.entries !== "function") return existingByPage;
@@ -475,21 +520,34 @@
     return existingByPage;
   }
 
-  async function findExistingArchiveInRoot(rootHandle, cleanTitle, gid) {
+  async function findExistingArchiveInRoot(rootHandle, cleanTitle, gid, archiveSubdir = "") {
     if (!rootHandle) return null;
-    const namesToTry = [
-      `${cleanTitle}.cbz`,
-      `${cleanTitle}.zip`,
-      gid ? `[${gid}] ${cleanTitle}.cbz` : "",
-      gid ? `[${gid}] ${cleanTitle}.zip` : ""
-    ].filter(Boolean);
+    let searchDir = rootHandle;
+    if (archiveSubdir) {
+      const subFound = await findExistingMangaSubfolderHandle(rootHandle, archiveSubdir, "", "", false);
+      if (!subFound || !subFound.handle) return null;
+      searchDir = subFound.handle;
+    }
+
+    const namesToTry = archiveSubdir
+      ? [`${cleanTitle}.cbz`, `${cleanTitle}.zip`]
+      : [
+          `${cleanTitle}.cbz`,
+          `${cleanTitle}.zip`,
+          gid ? `[${gid}] ${cleanTitle}.cbz` : "",
+          gid ? `[${gid}] ${cleanTitle}.zip` : ""
+        ].filter(Boolean);
 
     for (const archiveName of namesToTry) {
       try {
-        const fh = await rootHandle.getFileHandle(archiveName, { create: false });
+        const fh = await searchDir.getFileHandle(archiveName, { create: false });
         const file = await fh.getFile();
         if (file && file.size > 512) {
-          return { name: archiveName, size: file.size };
+          return {
+            name: archiveName,
+            relPath: archiveSubdir ? `${archiveSubdir}/${archiveName}` : archiveName,
+            size: file.size
+          };
         }
       } catch {
         // not found
@@ -498,8 +556,24 @@
     return null;
   }
 
+  function resolveMetaFolderPath(meta, folderTemplate) {
+    if (meta && meta.source === "mangadex" && MD) {
+      if (meta.mode === "md_title") {
+        return MD.buildMangaDexMangaFolder(folderTemplate || "{title}", meta.mangaId, meta.title);
+      }
+      return MD.buildMangaDexFolderPath(folderTemplate || "{title}", meta, meta);
+    }
+    return buildFolderPath(folderTemplate || "{title}", meta.gid, meta.title);
+  }
+
   async function inspectExistingMangaStatus(meta, folderTemplate) {
-    const folderName = buildFolderPath(folderTemplate || "{title}", meta.gid, meta.title);
+    const isMd = Boolean(meta && meta.source === "mangadex" && MD);
+    const folderName = resolveMetaFolderPath(meta, folderTemplate);
+    const archiveSubdir = isMd
+      ? MD.buildMangaDexMangaFolder(folderTemplate || "{title}", meta.mangaId, meta.mangaTitle || meta.title)
+      : "";
+    const archiveStem = isMd ? meta.chapterFolderName : meta.title;
+
     const dirStatus = await querySavedDirPermissionStatus();
     state.folderPermission = dirStatus.state;
     if (dirStatus.handle) {
@@ -511,33 +585,35 @@
         dirStatus.handle,
         folderName,
         meta.gid,
-        meta.title
+        meta.title,
+        !isMd
       );
       if (foundSub && foundSub.handle) {
         state.lastMangaDirHandle = foundSub.handle;
         state.lastMatchedSubpath = foundSub.matchedPath;
         const pagesMap = await scanExistingPagePrefixes(foundSub.handle);
-        const count = pagesMap.size;
-        if (count >= meta.totalPages && meta.totalPages > 0) {
+        const exactCount =
+          meta.totalPages > 0 ? countPagesInRange(pagesMap, 1, meta.totalPages) : pagesMap.size;
+        if (exactCount >= meta.totalPages && meta.totalPages > 0) {
           await saveDownloadedGalleryRecord(meta.gid, {
             title: meta.title,
             folderName: foundSub.matchedPath,
-            pagesCount: count,
+            pagesCount: exactCount,
             totalPages: meta.totalPages,
             complete: true
           });
           return {
             status: "complete_folder",
-            existingCount: count,
+            existingCount: exactCount,
             totalPages: meta.totalPages,
             matchedPath: `${dirStatus.name}/${foundSub.matchedPath}`,
             pagesMap
           };
         }
-        if (count > 0) {
+        if (pagesMap.size > 0) {
           return {
             status: "partial_folder",
-            existingCount: count,
+            existingCount: exactCount > 0 ? exactCount : pagesMap.size,
             totalPages: meta.totalPages,
             matchedPath: `${dirStatus.name}/${foundSub.matchedPath}`,
             pagesMap
@@ -545,11 +621,16 @@
         }
       }
 
-      const foundArch = await findExistingArchiveInRoot(dirStatus.handle, meta.title, meta.gid);
+      const foundArch = await findExistingArchiveInRoot(
+        dirStatus.handle,
+        archiveStem,
+        meta.gid,
+        archiveSubdir
+      );
       if (foundArch) {
         await saveDownloadedGalleryRecord(meta.gid, {
           title: meta.title,
-          archiveName: foundArch.name,
+          archiveName: foundArch.relPath,
           pagesCount: meta.totalPages,
           totalPages: meta.totalPages,
           complete: true
@@ -558,7 +639,7 @@
           status: "complete_archive",
           existingCount: meta.totalPages,
           totalPages: meta.totalPages,
-          matchedPath: `${dirStatus.name}/${foundArch.name}`,
+          matchedPath: `${dirStatus.name}/${foundArch.relPath}`,
           pagesMap: new Map()
         };
       }
@@ -600,12 +681,47 @@
   }
 
   const path = window.location.pathname;
-  const isGalleryPage = path.startsWith("/g/");
-  const isReaderPage = path.startsWith("/s/");
+  const isGalleryPage = !isMangaDex && path.startsWith("/g/");
+  const isReaderPage = !isMangaDex && path.startsWith("/s/");
 
-  if (!isGalleryPage && !isReaderPage) return;
+  if (!isMangaDex && !isGalleryPage && !isReaderPage) return;
 
   function detectPageMetadata() {
+    if (isMangaDex) {
+      if (state.meta && state.meta.source === "mangadex") {
+        return state.meta;
+      }
+      const route = MD ? MD.parseMangaDexRoute(window.location.pathname) : null;
+      if (route && route.type === "chapter") {
+        return {
+          source: "mangadex",
+          mode: "md_chapter",
+          gid: `md:${route.chapterId}`,
+          chapterId: route.chapterId,
+          mangaId: "",
+          mangaRawTitle: document.title || "MangaDex Chapter",
+          mangaTitle: sanitizeName(document.title || "MangaDex Chapter", 95),
+          chapterFolderName: "Chapter",
+          rawTitle: document.title || "MangaDex Chapter",
+          title: sanitizeName(document.title || "MangaDex Chapter", 95),
+          totalPages: 1,
+          startPage: route.startPage || 1
+        };
+      }
+      if (route && route.type === "title") {
+        return {
+          source: "mangadex",
+          mode: "md_title",
+          gid: `md_title:${route.mangaId}`,
+          mangaId: route.mangaId,
+          rawTitle: document.title || "MangaDex Title",
+          title: sanitizeName(document.title || "MangaDex Title", 95),
+          totalPages: 0,
+          startPage: 1
+        };
+      }
+      return { gid: 0, title: "Manga", totalPages: 0, startPage: 1 };
+    }
     return detectMetaWithMode(isGalleryPage);
   }
 
@@ -848,7 +964,14 @@
     }
   }
 
-  async function saveArchiveToDisk(collectedFiles, meta, settings, archiveFileName, rootHandle = null) {
+  async function saveArchiveToDisk(
+    collectedFiles,
+    meta,
+    settings,
+    archiveFileName,
+    rootHandle = null,
+    archiveSubfolder = ""
+  ) {
     const isCbz = settings.saveMode === "cbz";
     const filesToPack = collectedFiles.splice(0, collectedFiles.length);
     if (settings.includeComicInfo !== false) {
@@ -877,7 +1000,10 @@
       try {
         const perm = await activeRoot.queryPermission({ mode: "readwrite" });
         if (perm === "granted") {
-          const fileHandle = await activeRoot.getFileHandle(archiveFileName, { create: true });
+          const targetDir = archiveSubfolder
+            ? await getOrCreateSubfolderHandle(activeRoot, archiveSubfolder)
+            : activeRoot;
+          const fileHandle = await targetDir.getFileHandle(archiveFileName, { create: true });
           const writable = await fileHandle.createWritable();
           await writable.write(zipBlob);
           await writable.close();
@@ -885,16 +1011,19 @@
           return {
             savedInRootDir: true,
             savedViaDownloadsApi: false,
-            dirName: activeRoot.name
+            dirName: archiveSubfolder ? `${activeRoot.name}/${archiveSubfolder}` : activeRoot.name
           };
         }
-      } catch {
-        // ignore and fallback
+      } catch (err) {
+        console.warn("[ExManga Harvester] Ошибка прямой записи архива, переход на chrome.downloads:", err);
       }
     }
 
     const blobUrl = URL.createObjectURL(zipBlob);
-    const dlRelPath = isRootDownloadsItself ? archiveFileName : `${rootName}/${archiveFileName}`;
+    const relPrefix = archiveSubfolder ? `${archiveSubfolder}/` : "";
+    const dlRelPath = isRootDownloadsItself
+      ? `${relPrefix}${archiveFileName}`
+      : `${rootName}/${relPrefix}${archiveFileName}`;
     let downloadAlreadyCreated = false;
     try {
       const dlResp = await safeRuntimeMessage({
@@ -910,7 +1039,7 @@
         if (typeof dlResp.downloadId === "number") {
           await saveDownloadedGalleryRecord(meta.gid, {
             explorerDownloadId: dlResp.downloadId,
-            archiveName: archiveFileName,
+            archiveName: `${relPrefix}${archiveFileName}`,
             savedViaDownloadsApi: true,
             savedInRootDir: !isRootDownloadsItself
           });
@@ -951,7 +1080,7 @@
       const s = stored?.harvesterSettings || {};
       const subPath =
         state.lastMatchedSubpath ||
-        buildFolderPath(s.folderTemplate || "{title}", meta.gid, meta.title);
+        resolveMetaFolderPath(meta, s.folderTemplate || "{title}");
       const cachedRecord = await getDownloadedGalleryRecord(meta.gid);
       const isArchiveMode = state.lastSaveMode === "cbz" || state.lastSaveMode === "zip";
       const archiveSavedViaDownloads =
@@ -1043,6 +1172,18 @@
     if (state.running) return;
     const meta = detectPageMetadata();
     state.meta = meta;
+
+    if (isMangaDex && MD) {
+      if (meta?.mode === "md_title" || mdTitleState.active) {
+        return startMangaDexBatchHarvest(customOptions, preAcquiredRootDirHandle, forceRedownload);
+      }
+      if (meta?.mode === "md_chapter") {
+        return startMangaDexChapterHarvest(customOptions, preAcquiredRootDirHandle, forceRedownload);
+      }
+      syncUI("Откройте страницу главы (/chapter/...) или манги (/title/...) на MangaDex.", true);
+      return;
+    }
+
     syncUI("Подготовка к загрузке...", true);
 
     let stored = {};
@@ -1436,8 +1577,9 @@
           const lastSaveRes = finalFlush
             ? finalFlush.saveRes
             : { savedInRootDir: false, savedViaDownloadsApi: true, dirName: "Загрузки" };
-          state.existingStatus = "complete_archive";
-          state.existingCount = totalPackedPages;
+          const isFullRange = startPage === 1 && endPage === meta.totalPages;
+          state.existingStatus = isFullRange ? "complete_archive" : "none";
+          state.existingCount = isFullRange ? totalPackedPages : 0;
           await saveDownloadedGalleryRecord(meta.gid, {
             title: meta.title,
             archiveName: lastArchiveName,
@@ -1446,7 +1588,7 @@
             savedViaDownloadsApi: Boolean(lastSaveRes.savedViaDownloadsApi),
             savedInRootDir: Boolean(lastSaveRes.savedInRootDir),
             ...(lastSaveRes.savedViaDownloadsApi ? {} : { explorerDownloadId: null }),
-            complete: startPage === 1 && endPage === meta.totalPages
+            complete: isFullRange
           });
           applyExistingBadgeUI();
 
@@ -1462,23 +1604,36 @@
         if (targetMangaDirHandle && settings.includeComicInfo !== false) {
           await writeComicInfoDirectly(targetMangaDirHandle, meta, true);
         }
+        const updatedMap = targetMangaDirHandle
+          ? await scanExistingPagePrefixes(targetMangaDirHandle)
+          : new Map();
+        const totalOnDisk =
+          meta.totalPages > 0 ? countPagesInRange(updatedMap, 1, meta.totalPages) : updatedMap.size;
+        const isFullyComplete =
+          (startPage === 1 && endPage === meta.totalPages) ||
+          (meta.totalPages > 0 && totalOnDisk >= meta.totalPages);
+
         state.lastSavedViaDownloadsApi = false;
-        state.existingStatus = "complete_folder";
-        state.existingCount = meta.totalPages;
+        state.existingStatus = isFullyComplete
+          ? "complete_folder"
+          : totalOnDisk > 0
+            ? "partial_folder"
+            : "none";
+        state.existingCount = totalOnDisk || totalToDownload;
         await saveDownloadedGalleryRecord(meta.gid, {
           title: meta.title,
           folderName,
-          pagesCount: totalToDownload,
+          pagesCount: state.existingCount,
           totalPages: meta.totalPages,
           savedViaDownloadsApi: false,
           explorerDownloadId: null,
-          complete: startPage === 1 && endPage === meta.totalPages
+          complete: isFullyComplete
         });
         applyExistingBadgeUI();
 
         const skippedNote = skippedCount > 0 ? ` (пропущено уже бывших: ${skippedCount})` : "";
         syncUI(
-          `✅ Готово! Все ${totalToDownload} стр.${skippedNote} сохранены в "${rootDirName}/${folderName}". Нажмите «📂 Открыть папку».`
+          `✅ Готово! ${totalToDownload} стр.${skippedNote} сохранены в "${rootDirName}/${folderName}". Нажмите «📂 Открыть папку».`
         );
       }
     } catch (err) {
@@ -1532,6 +1687,15 @@
 
   function applyExistingBadgeUI() {
     if (!uiEls || !uiEls.existingBadge || !state.meta) return;
+    if (state.meta.mode === "md_title") {
+      const selCount = getSelectedMdChapters().length;
+      uiEls.existingBadge.style.display = "none";
+      uiEls.startBtn.textContent = selCount > 0 ? `Скачать главы (${selCount})` : "Скачать";
+      uiEls.startBtn.classList.remove("mhs-btn-done");
+      uiEls.startBtn.disabled = state.running || selCount === 0;
+      uiEls.startBtn.title = "Скачать выбранные главы MangaDex";
+      return;
+    }
     const st = state.existingStatus;
     if (st === "complete_folder" || st === "complete_archive" || st === "complete_cached") {
       uiEls.existingBadge.style.display = "inline-flex";
@@ -1652,7 +1816,7 @@
     panel.innerHTML = `
       <div class="mhs-header">
         <div class="mhs-title">
-          <span>ExManga Harvester v2.2.2</span>
+          <span>ExManga Harvester v2.3.0</span>
           <span class="mhs-badge" id="mhs-badge-meta"></span>
           <span class="mhs-badge" id="mhs-badge-existing" style="display:none;"></span>
         </div>
@@ -1911,6 +2075,1743 @@
     return true;
   }
 
+  // =========================================================================
+  // === Интеграция MangaDex (/chapter/<uuid> и /title/<uuid>)              ===
+  // =========================================================================
+
+  let mdRouteWatcherTimer = null;
+  let mdReattachObserver = null;
+  let mdRouteCheckHandler = null;
+  let activeMdRouteKey = "";
+  let activeMdRouteMountSeq = 0;
+
+  const mdTitleState = {
+    active: false,
+    mangaMeta: null,
+    chapters: [],
+    languages: [],
+    selectedLang: "",
+    selectedIds: new Set(),
+    statusById: new Map(), // chapterId -> { state: "ok"|"partial"|"none"|"downloading"|"error", text: "" }
+    lastClickedIndex: -1
+  };
+
+  function getSelectedMdChapters() {
+    if (!mdTitleState.active) return [];
+    return mdTitleState.chapters.filter(
+      (ch) => !ch.isExternal && ch.pages > 0 && mdTitleState.selectedIds.has(ch.chapterId)
+    );
+  }
+
+  async function mdFetchJsonViaContentOrBg(url) {
+    let contentErr = null;
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        { method: "GET", credentials: "omit", cache: "no-store" },
+        NETWORK_TIMEOUT_MS
+      );
+      if (res.ok) {
+        return await res.json();
+      }
+      if (res.status === 429 || res.status >= 500) {
+        await sleep(1200);
+      } else {
+        contentErr = new Error(`MangaDex API HTTP ${res.status}`);
+      }
+    } catch (err) {
+      contentErr = err;
+    }
+
+    const bgResp = await safeRuntimeMessage({ action: "fetchMangaDexJson", url });
+    if (bgResp && bgResp.ok && bgResp.data) {
+      return bgResp.data;
+    }
+    throw new Error(bgResp?.error || contentErr?.message || "Ошибка запроса к MangaDex API");
+  }
+
+  async function fetchMangaDexPageWithRetry({
+    chapterId,
+    pageNumber,
+    atHomeRef,
+    quality,
+    settings,
+    updateStatus
+  }) {
+    const maxRetries = Math.max(0, Number(settings.maxRetries ?? 3));
+    let useFallbackQuality = false;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (state.cancelled || instanceAborted) {
+        throw new Error("Загрузка отменена пользователем");
+      }
+
+      const urls = MD.buildAtHomePageUrls(atHomeRef.current, pageNumber - 1, quality);
+      const targetUrl =
+        useFallbackQuality && urls.fallbackUrl ? urls.fallbackUrl : urls.primaryUrl;
+
+      if (!targetUrl) {
+        throw new Error(`Не найден URL страницы ${pageNumber} главы MangaDex`);
+      }
+
+      const resp = await safeRuntimeMessage({
+        action: "fetchImageBytes",
+        url: targetUrl,
+        includeCredentials: false,
+        site: "mangadex"
+      });
+
+      if (resp && resp.ok && resp.base64) {
+        return { resp, usedUrl: resp.finalUrl || targetUrl };
+      }
+
+      if (attempt < maxRetries) {
+        const waitMs = resp?.isRateLimited
+          ? 2000 + Math.floor(Math.random() * 400)
+          : 800 + Math.floor(Math.random() * 350);
+        updateStatus(
+          `Сбой CDN MangaDex на стр. ${pageNumber} (${resp?.error || "ошибка"}). Обновление узла (${attempt + 1}/${maxRetries})...`
+        );
+        await sleep(waitMs);
+        try {
+          atHomeRef.current = await MD.fetchAtHomeServer(
+            chapterId,
+            attempt >= 1,
+            mdFetchJsonViaContentOrBg
+          );
+        } catch {
+          // Если обновление сервера не удалось — попробуем с текущим на следующей итерации
+        }
+        continue;
+      }
+
+      if (
+        !useFallbackQuality &&
+        urls.fallbackUrl &&
+        urls.fallbackUrl !== urls.primaryUrl &&
+        settings.fallbackOriginal !== false
+      ) {
+        updateStatus(
+          `Основная версия стр. ${pageNumber} недоступна (${resp?.error || "ошибка"}). Переход на запасное качество...`
+        );
+        useFallbackQuality = true;
+        attempt = maxRetries - 1;
+        continue;
+      }
+
+      throw new Error(`Сбой скачивания стр. ${pageNumber}: ${resp?.error || "нет ответа"}`);
+    }
+  }
+
+  async function resolveRootDirHandleForMode(saveMode, preAcquiredRootDirHandle, settings) {
+    let rootHandle = preAcquiredRootDirHandle || state.rootDirHandle;
+    let rootDirName = rootHandle?.name || "";
+
+    if (saveMode === "folder") {
+      const forceNewFromSync =
+        Boolean(settings.needsFolderHandleSync) || state.folderPermission === "resync_needed";
+      if (preAcquiredRootDirHandle) {
+        rootHandle = preAcquiredRootDirHandle;
+      } else {
+        rootHandle =
+          (forceNewFromSync ? null : rootHandle) ||
+          (await ensureBaseDirectoryHandle(forceNewFromSync));
+      }
+      state.rootDirHandle = rootHandle;
+      state.folderPermission = "granted";
+      rootDirName = rootHandle.name || "Выбранная папка";
+      updateFolderBtnLabel(rootDirName, "granted");
+      ensureExplorerPathSyncedForHandle(rootHandle, forceNewFromSync).catch(() => {});
+      return { rootHandle, rootDirName };
+    }
+
+    if (!rootHandle && !settings.needsFolderHandleSync) {
+      const saved = await getSavedRootDirHandle();
+      if (saved) {
+        try {
+          let perm = await saved.queryPermission({ mode: "readwrite" });
+          if (perm !== "granted") {
+            perm = await saved.requestPermission({ mode: "readwrite" });
+          }
+          if (perm === "granted") {
+            rootHandle = saved;
+            state.rootDirHandle = saved;
+            state.folderPermission = "granted";
+            rootDirName = saved.name || "Выбранная папка";
+            updateFolderBtnLabel(rootDirName, "granted");
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { rootHandle, rootDirName };
+  }
+
+  async function downloadMangaDexSingleChapter({
+    meta,
+    startPage,
+    endPage,
+    settings,
+    rootHandle,
+    rootDirName,
+    forceRedownload = false,
+    onProgress = null
+  }) {
+    const mangaFolder = MD.buildMangaDexMangaFolder(
+      settings.folderTemplate || "{title}",
+      meta.mangaId,
+      meta.mangaTitle || meta.title
+    );
+    const chapterFolder = meta.chapterFolderName || MD.formatChapterFolderName(meta);
+    const nestedRelPath = `${mangaFolder}/${chapterFolder}`;
+
+    if (meta.isExternal || meta.isUnavailable) {
+      throw new Error(
+        meta.externalUrl
+          ? `Глава размещена на внешнем ресурсе (${meta.externalUrl})`
+          : "Глава недоступна на серверах MangaDex"
+      );
+    }
+
+    const atHomeRef = {
+      current: await MD.fetchAtHomeServer(meta.chapterId, false, mdFetchJsonViaContentOrBg)
+    };
+    const apiDataLen = Array.isArray(atHomeRef.current?.chapter?.data)
+      ? atHomeRef.current.chapter.data.length
+      : 0;
+    const effectiveTotalPages = apiDataLen || meta.totalPages || 0;
+    if (effectiveTotalPages <= 0) {
+      throw new Error("В этой главе MangaDex нет доступных страниц");
+    }
+    meta.totalPages = effectiveTotalPages;
+
+    const effStart = Math.max(1, Math.min(effectiveTotalPages, Number(startPage || 1)));
+    const effEnd = Math.max(effStart, Math.min(effectiveTotalPages, Number(endPage || effectiveTotalPages)));
+    const totalToDownload = effEnd - effStart + 1;
+
+    let targetChapterDirHandle = null;
+    let existingPagesMap = new Map();
+
+    if (!forceRedownload && settings.smartResume !== false && rootHandle) {
+      if (settings.saveMode === "folder") {
+        const existingSub = await findExistingMangaSubfolderHandle(
+          rootHandle,
+          nestedRelPath,
+          meta.gid,
+          meta.title,
+          false
+        );
+        if (existingSub && existingSub.handle) {
+          targetChapterDirHandle = existingSub.handle;
+          existingPagesMap = await scanExistingPagePrefixes(existingSub.handle);
+          const haveInRange = countPagesInRange(existingPagesMap, effStart, effEnd);
+          if (haveInRange >= totalToDownload) {
+            await writeComicInfoDirectly(
+              existingSub.handle,
+              meta,
+              settings.includeComicInfo !== false
+            );
+            await saveDownloadedGalleryRecord(meta.gid, {
+              title: meta.rawTitle || meta.title,
+              folderName: nestedRelPath,
+              pagesCount: haveInRange,
+              totalPages: effectiveTotalPages,
+              savedViaDownloadsApi: false,
+              explorerDownloadId: null,
+              complete: true
+            });
+            return {
+              skippedAll: true,
+              skippedCount: haveInRange,
+              downloadedCount: 0,
+              nestedRelPath,
+              mangaFolder,
+              targetDirHandle: existingSub.handle
+            };
+          }
+        }
+      } else {
+        const existingArch = await findExistingArchiveInRoot(
+          rootHandle,
+          chapterFolder,
+          meta.gid,
+          mangaFolder
+        );
+        if (existingArch && effStart === 1 && effEnd === effectiveTotalPages) {
+          await saveDownloadedGalleryRecord(meta.gid, {
+            title: meta.rawTitle || meta.title,
+            archiveName: existingArch.relPath,
+            pagesCount: effectiveTotalPages,
+            totalPages: effectiveTotalPages,
+            complete: true
+          });
+          return {
+            skippedAll: true,
+            skippedCount: effectiveTotalPages,
+            downloadedCount: 0,
+            nestedRelPath,
+            mangaFolder,
+            archiveName: existingArch.relPath
+          };
+        }
+      }
+    }
+
+    if (settings.saveMode === "folder" && !targetChapterDirHandle) {
+      targetChapterDirHandle = await getOrCreateSubfolderHandle(rootHandle, nestedRelPath);
+      if (!forceRedownload && settings.smartResume !== false) {
+        existingPagesMap = await scanExistingPagePrefixes(targetChapterDirHandle);
+      }
+    }
+
+    if (settings.saveMode === "folder" && targetChapterDirHandle && settings.includeComicInfo !== false) {
+      await writeComicInfoDirectly(targetChapterDirHandle, meta, true);
+    }
+
+    const collectedFiles = [];
+    let collectedBytes = 0;
+    let savedPartCount = 0;
+    let totalPackedPages = 0;
+    let lastCompletedPage = effStart - 1;
+    let skippedCount = 0;
+    let downloadedCount = 0;
+
+    async function flushMdArchiveVolume(isFinalPart) {
+      if (collectedFiles.length === 0) return null;
+      const pagesInVolume = collectedFiles.length;
+      const ext = settings.saveMode === "cbz" ? "cbz" : "zip";
+      const rangeSuffix =
+        effStart === 1 && effEnd === effectiveTotalPages ? "" : `_p${effStart}-${effEnd}`;
+      const partSuffix =
+        !isFinalPart || savedPartCount > 0 ? `_part${savedPartCount + 1}` : "";
+      const archiveName = `${chapterFolder}${rangeSuffix}${partSuffix}.${ext}`;
+      if (typeof onProgress === "function") {
+        onProgress(
+          lastCompletedPage - effStart + 1,
+          totalToDownload,
+          `Упаковка тома ${savedPartCount + 1} (${pagesInVolume} стр.) в ${ext.toUpperCase()}...`
+        );
+      }
+      collectedBytes = 0;
+      const saveRes = await saveArchiveToDisk(
+        collectedFiles,
+        meta,
+        settings,
+        archiveName,
+        rootHandle,
+        mangaFolder
+      );
+      totalPackedPages += pagesInVolume;
+      savedPartCount += 1;
+      return { archiveName, saveRes };
+    }
+
+    try {
+      for (let page = effStart; page <= effEnd; page++) {
+        await waitWhilePaused();
+        if (state.cancelled || instanceAborted) {
+          throw new Error("Загрузка отменена пользователем");
+        }
+
+        const stepIndex = page - effStart + 1;
+        if (!forceRedownload && settings.saveMode === "folder" && existingPagesMap.has(page)) {
+          skippedCount++;
+          lastCompletedPage = page;
+          if (typeof onProgress === "function") {
+            onProgress(
+              stepIndex,
+              totalToDownload,
+              `Пропуск стр. ${page} (${existingPagesMap.get(page)}) [${stepIndex}/${totalToDownload}]`
+            );
+          }
+          continue;
+        }
+
+        if (typeof onProgress === "function") {
+          onProgress(
+            stepIndex - 1,
+            totalToDownload,
+            `Скачивание ${chapterFolder}: стр. ${page} из ${effEnd} (${stepIndex}/${totalToDownload})...`
+          );
+        }
+
+        const { resp, usedUrl } = await fetchMangaDexPageWithRetry({
+          chapterId: meta.chapterId,
+          pageNumber: page,
+          atHomeRef,
+          quality: settings.quality,
+          settings,
+          updateStatus: (txt) => {
+            if (typeof onProgress === "function") onProgress(stepIndex - 1, totalToDownload, txt);
+          }
+        });
+
+        const rawInfo = extractOriginalBaseName(usedUrl, resp.contentType, page);
+        const cleanStem = MD.shortenMangaDexStem(rawInfo.stem);
+        const entryFileName = formatEntryName(
+          page,
+          effectiveTotalPages,
+          cleanStem,
+          rawInfo.ext,
+          settings.fileTemplate
+        );
+        const bytes = base64ToUint8Array(resp.base64);
+
+        if (settings.saveMode === "folder" && targetChapterDirHandle) {
+          const fh = await targetChapterDirHandle.getFileHandle(entryFileName, { create: true });
+          const writable = await fh.createWritable();
+          await writable.write(bytes);
+          await writable.close();
+        } else {
+          if (collectedFiles.length > 0 && collectedBytes + bytes.length > MAX_ARCHIVE_PART_BYTES) {
+            await flushMdArchiveVolume(false);
+          }
+          collectedFiles.push({ name: entryFileName, data: bytes });
+          collectedBytes += bytes.length;
+        }
+
+        downloadedCount++;
+        lastCompletedPage = page;
+        if (typeof onProgress === "function") {
+          onProgress(
+            stepIndex,
+            totalToDownload,
+            `Готово ${stepIndex} из ${totalToDownload} (${nestedRelPath}/${entryFileName})`
+          );
+        }
+
+        if (page < effEnd) {
+          const cdnDelay = Math.min(Math.max(150, Number(settings.delayMs || 1200)), 450);
+          await sleep(cdnDelay + Math.floor(Math.random() * 120));
+        }
+      }
+
+      if (settings.saveMode === "cbz" || settings.saveMode === "zip") {
+        const finalFlush = await flushMdArchiveVolume(true);
+        const lastArchiveName = finalFlush
+          ? `${mangaFolder}/${finalFlush.archiveName}`
+          : `${nestedRelPath}.${settings.saveMode}`;
+        const lastSaveRes = finalFlush
+          ? finalFlush.saveRes
+          : { savedInRootDir: false, savedViaDownloadsApi: true, dirName: "Загрузки" };
+        const isFullRange = effStart === 1 && effEnd === effectiveTotalPages;
+        await saveDownloadedGalleryRecord(meta.gid, {
+          title: meta.rawTitle || meta.title,
+          archiveName: lastArchiveName,
+          pagesCount: totalPackedPages,
+          totalPages: effectiveTotalPages,
+          savedViaDownloadsApi: Boolean(lastSaveRes.savedViaDownloadsApi),
+          savedInRootDir: Boolean(lastSaveRes.savedInRootDir),
+          ...(lastSaveRes.savedViaDownloadsApi ? {} : { explorerDownloadId: null }),
+          complete: isFullRange
+        });
+        return {
+          skippedAll: false,
+          skippedCount,
+          downloadedCount,
+          totalPackedPages,
+          savedPartCount,
+          nestedRelPath,
+          mangaFolder,
+          archiveName: lastArchiveName,
+          saveRes: lastSaveRes
+        };
+      }
+
+      if (targetChapterDirHandle && settings.includeComicInfo !== false) {
+        await writeComicInfoDirectly(targetChapterDirHandle, meta, true);
+      }
+      const updatedMap = targetChapterDirHandle
+        ? await scanExistingPagePrefixes(targetChapterDirHandle)
+        : new Map();
+      const totalOnDisk = countPagesInRange(updatedMap, 1, effectiveTotalPages);
+      const isFullyComplete =
+        (effStart === 1 && effEnd === effectiveTotalPages) || totalOnDisk >= effectiveTotalPages;
+
+      await saveDownloadedGalleryRecord(meta.gid, {
+        title: meta.rawTitle || meta.title,
+        folderName: nestedRelPath,
+        pagesCount: totalOnDisk || totalToDownload,
+        totalPages: effectiveTotalPages,
+        savedViaDownloadsApi: false,
+        explorerDownloadId: null,
+        complete: isFullyComplete
+      });
+
+      return {
+        skippedAll: false,
+        skippedCount,
+        downloadedCount,
+        totalOnDisk,
+        isFullyComplete,
+        nestedRelPath,
+        mangaFolder,
+        rootDirName,
+        targetDirHandle: targetChapterDirHandle
+      };
+    } catch (err) {
+      if (
+        (settings.saveMode === "cbz" || settings.saveMode === "zip") &&
+        collectedFiles.length > 0
+      ) {
+        try {
+          const ext = settings.saveMode === "cbz" ? "cbz" : "zip";
+          const partialName = `${chapterFolder}_partial_p${effStart}-${lastCompletedPage}.${ext}`;
+          await saveArchiveToDisk(collectedFiles, meta, settings, partialName, rootHandle, mangaFolder);
+          err.rescuedArchiveName = partialName;
+        } catch {
+          // ignore rescue error
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function startMangaDexChapterHarvest(
+    customOptions = {},
+    preAcquiredRootDirHandle = null,
+    forceRedownload = false
+  ) {
+    if (state.running) return;
+    let meta = state.meta;
+    if (!meta || meta.source !== "mangadex" || meta.mode !== "md_chapter") {
+      syncUI("Метаданные главы MangaDex ещё не загружены.", true);
+      return;
+    }
+
+    syncUI("Подготовка к загрузке главы MangaDex...", true);
+
+    let stored = {};
+    try {
+      stored = await safeStorageGet(["harvesterSettings"]);
+    } catch (err) {
+      syncUI(`Остановлено: ${err.message || String(err)}`, true);
+      return;
+    }
+
+    const settings = {
+      saveMode: "folder",
+      quality: "webp",
+      delayMs: 1200,
+      maxRetries: 3,
+      folderTemplate: "{title}",
+      fileTemplate: "{page_pad}_{orig_name}",
+      smartResume: true,
+      includeComicInfo: true,
+      fallbackOriginal: true,
+      ...(stored.harvesterSettings || {}),
+      ...customOptions
+    };
+    if (settings.saveMode === "picker") settings.saveMode = "folder";
+    state.lastSaveMode = settings.saveMode;
+
+    const prevSettings = stored.harvesterSettings || {};
+    await safeStorageSet({
+      harvesterSettings: {
+        ...prevSettings,
+        saveMode: settings.saveMode,
+        quality: settings.quality,
+        delayMs: settings.delayMs,
+        maxRetries: settings.maxRetries,
+        folderTemplate: settings.folderTemplate,
+        fileTemplate: settings.fileTemplate,
+        smartResume: settings.smartResume,
+        includeComicInfo: settings.includeComicInfo,
+        fallbackOriginal: settings.fallbackOriginal
+      }
+    });
+
+    let rootHandle = null;
+    let rootDirName = "";
+    try {
+      const resolved = await resolveRootDirHandleForMode(
+        settings.saveMode,
+        preAcquiredRootDirHandle,
+        settings
+      );
+      rootHandle = resolved.rootHandle;
+      rootDirName = resolved.rootDirName;
+    } catch (err) {
+      if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
+        highlightButton(
+          uiEls?.pickDirBtn,
+          "Браузер требует 1 клик на самой странице для доступа к папке — нажмите подсвеченную кнопку «📁 Куда» или «Скачать» на панели страницы."
+        );
+      } else if (err && err.name === "AbortError") {
+        syncUI("Выбор папки отменён пользователем.");
+      } else {
+        syncUI(`Ошибка доступа к папке: ${err?.message || String(err)}`);
+      }
+      return;
+    }
+
+    const startPage = Math.max(1, Math.min(meta.totalPages || 1, Number(settings.startPage || 1)));
+    const endPage = Math.max(
+      startPage,
+      Math.min(meta.totalPages || startPage, Number(settings.endPage || meta.totalPages || startPage))
+    );
+
+    state.running = true;
+    state.paused = false;
+    state.cancelled = false;
+    state.current = 0;
+    state.total = endPage - startPage + 1;
+    syncUI("Запрос сервера MangaDex@Home...");
+
+    try {
+      const result = await downloadMangaDexSingleChapter({
+        meta,
+        startPage,
+        endPage,
+        settings,
+        rootHandle,
+        rootDirName,
+        forceRedownload,
+        onProgress: (done, total, text) => {
+          state.current = done;
+          state.total = total;
+          syncUI(text);
+        }
+      });
+
+      state.lastMatchedSubpath = result.nestedRelPath;
+      if (result.targetDirHandle) {
+        state.lastMangaDirHandle = result.targetDirHandle;
+      }
+
+      if (result.skippedAll) {
+        state.existingStatus = settings.saveMode === "folder" ? "complete_folder" : "complete_archive";
+        state.existingCount = meta.totalPages;
+        state.current = state.total;
+        applyExistingBadgeUI();
+        syncUI(
+          `✅ Глава уже полностью сохранена (${result.nestedRelPath})! Shift + клик — перекачать.`
+        );
+      } else if (settings.saveMode === "cbz" || settings.saveMode === "zip") {
+        const isFullRange = startPage === 1 && endPage === meta.totalPages;
+        state.existingStatus = isFullRange ? "complete_archive" : "none";
+        state.existingCount = isFullRange ? result.totalPackedPages : 0;
+        applyExistingBadgeUI();
+        const whereText = result.saveRes?.savedInRootDir
+          ? `в папку "${result.saveRes.dirName}" (${result.archiveName})`
+          : `как "${result.archiveName}"`;
+        syncUI(
+          `✅ Архив главы сохранён ${whereText} (${result.totalPackedPages} стр.)! Нажмите «📂 Открыть папку».`
+        );
+      } else {
+        state.lastSavedViaDownloadsApi = false;
+        state.existingStatus = result.isFullyComplete ? "complete_folder" : "partial_folder";
+        state.existingCount = result.totalOnDisk || state.total;
+        applyExistingBadgeUI();
+        const skippedNote =
+          result.skippedCount > 0 ? ` (пропущено уже бывших: ${result.skippedCount})` : "";
+        syncUI(
+          `✅ Готово! Глава сохранена в "${rootDirName}/${result.nestedRelPath}"${skippedNote}. Нажмите «📂 Открыть папку».`
+        );
+      }
+    } catch (err) {
+      if (err && err.rescuedArchiveName) {
+        syncUI(
+          `Остановлено (${err.message || String(err)}). Спасён частичный архив "${err.rescuedArchiveName}"!`
+        );
+      } else {
+        syncUI(`Остановлено: ${err?.message || String(err)}`);
+      }
+    } finally {
+      state.running = false;
+      state.paused = false;
+      syncUI(state.statusText);
+    }
+  }
+
+  async function startMangaDexBatchHarvest(
+    customOptions = {},
+    preAcquiredRootDirHandle = null,
+    forceRedownload = false
+  ) {
+    if (state.running) return;
+    if (!mdTitleState.active || !mdTitleState.mangaMeta) {
+      syncUI("Список глав ещё загружается.", true);
+      return;
+    }
+
+    const selectedChapters = getSelectedMdChapters();
+    if (selectedChapters.length === 0) {
+      syncUI("Выберите хотя бы одну главу для скачивания.", true);
+      return;
+    }
+
+    let stored = {};
+    try {
+      stored = await safeStorageGet(["harvesterSettings"]);
+    } catch (err) {
+      syncUI(`Остановлено: ${err.message || String(err)}`, true);
+      return;
+    }
+
+    const settings = {
+      saveMode: "folder",
+      quality: "webp",
+      delayMs: 1200,
+      maxRetries: 3,
+      folderTemplate: "{title}",
+      fileTemplate: "{page_pad}_{orig_name}",
+      smartResume: true,
+      includeComicInfo: true,
+      fallbackOriginal: true,
+      ...(stored.harvesterSettings || {}),
+      ...customOptions
+    };
+    if (settings.saveMode === "picker") settings.saveMode = "folder";
+    state.lastSaveMode = settings.saveMode;
+
+    const prevSettings = stored.harvesterSettings || {};
+    await safeStorageSet({
+      harvesterSettings: {
+        ...prevSettings,
+        saveMode: settings.saveMode,
+        quality: settings.quality,
+        delayMs: settings.delayMs,
+        maxRetries: settings.maxRetries,
+        folderTemplate: settings.folderTemplate,
+        fileTemplate: settings.fileTemplate,
+        smartResume: settings.smartResume,
+        includeComicInfo: settings.includeComicInfo,
+        fallbackOriginal: settings.fallbackOriginal
+      }
+    });
+
+    let rootHandle = null;
+    let rootDirName = "";
+    try {
+      const resolved = await resolveRootDirHandleForMode(
+        settings.saveMode,
+        preAcquiredRootDirHandle,
+        settings
+      );
+      rootHandle = resolved.rootHandle;
+      rootDirName = resolved.rootDirName;
+    } catch (err) {
+      if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
+        highlightButton(
+          uiEls?.pickDirBtn,
+          "Браузер требует 1 клик на самой странице для доступа к папке — нажмите подсвеченную кнопку «📁 Куда» или «Скачать» на панели страницы."
+        );
+      } else if (err && err.name === "AbortError") {
+        syncUI("Выбор папки отменён пользователем.");
+      } else {
+        syncUI(`Ошибка доступа к папке: ${err?.message || String(err)}`);
+      }
+      return;
+    }
+
+    const mangaFolder = MD.buildMangaDexMangaFolder(
+      settings.folderTemplate || "{title}",
+      mdTitleState.mangaMeta.mangaId,
+      mdTitleState.mangaMeta.title
+    );
+    state.lastMatchedSubpath = mangaFolder;
+
+    state.running = true;
+    state.paused = false;
+    state.cancelled = false;
+    state.current = 0;
+    state.total = selectedChapters.length;
+    syncUI(`Подготовка к скачиванию ${selectedChapters.length} глав...`, true);
+
+    let completedChapters = 0;
+    let skippedChapters = 0;
+    let failedChapters = 0;
+
+    try {
+      for (let idx = 0; idx < selectedChapters.length; idx++) {
+        await waitWhilePaused();
+        if (state.cancelled || instanceAborted) {
+          throw new Error("Загрузка отменена пользователем");
+        }
+
+        const ch = selectedChapters[idx];
+        mdTitleState.statusById.set(ch.chapterId, { state: "downloading", text: "⏳ Загрузка..." });
+        updateMdChapterRowStatusUI(ch.chapterId);
+
+        try {
+          const res = await downloadMangaDexSingleChapter({
+            meta: ch,
+            startPage: 1,
+            endPage: ch.pages,
+            settings,
+            rootHandle,
+            rootDirName,
+            forceRedownload,
+            onProgress: (donePages, totalPages, pageText) => {
+              const frac = totalPages > 0 ? donePages / totalPages : 0;
+              state.current = Math.min(
+                selectedChapters.length,
+                Number((idx + frac).toFixed(2))
+              );
+              syncUI(
+                `Глава ${idx + 1}/${selectedChapters.length} (${ch.chapterFolderName}): ${pageText}`
+              );
+            }
+          });
+
+          if (res.skippedAll) {
+            skippedChapters++;
+          } else {
+            completedChapters++;
+          }
+          mdTitleState.statusById.set(ch.chapterId, {
+            state: "ok",
+            text: settings.saveMode === "folder" ? "✅ В папке" : "✅ Архив"
+          });
+        } catch (chErr) {
+          if (state.cancelled || instanceAborted) {
+            mdTitleState.statusById.set(ch.chapterId, { state: "warn", text: "⏸ Отмена" });
+            updateMdChapterRowStatusUI(ch.chapterId);
+            throw chErr;
+          }
+          failedChapters++;
+          mdTitleState.statusById.set(ch.chapterId, {
+            state: "err",
+            text: "❌ Ошибка"
+          });
+          console.warn(`[ExManga Harvester] Ошибка главы ${ch.chapterId}:`, chErr);
+        }
+
+        updateMdChapterRowStatusUI(ch.chapterId);
+        state.current = idx + 1;
+        syncUI(
+          `Обработано глав: ${idx + 1} из ${selectedChapters.length} (скачано: ${completedChapters}, пропущено: ${skippedChapters}, ошибок: ${failedChapters})`
+        );
+
+        if (idx < selectedChapters.length - 1) {
+          await sleep(450);
+        }
+      }
+
+      if (settings.saveMode === "folder") {
+        state.lastSavedViaDownloadsApi = false;
+      }
+      const errNote = failedChapters > 0 ? `, ошибок: ${failedChapters}` : "";
+      const skipNote = skippedChapters > 0 ? `, пропущено: ${skippedChapters}` : "";
+      syncUI(
+        `✅ Готово! Глав скачано: ${completedChapters}${skipNote}${errNote}. Папка: "${mangaFolder}". Нажмите «📂 Открыть папку».`
+      );
+    } catch (err) {
+      syncUI(`Остановлено: ${err?.message || String(err)}`);
+    } finally {
+      state.running = false;
+      state.paused = false;
+      syncUI(state.statusText);
+    }
+  }
+
+  function findMangaDexChapterAnchor() {
+    const readerWrap = document.querySelector("div.md--reader-wrap");
+    if (!readerWrap) return null;
+
+    const headerMeta = readerWrap.querySelector(".reader--header-meta");
+    if (headerMeta && headerMeta.parentNode) {
+      return { mode: "before", el: headerMeta, container: readerWrap };
+    }
+
+    const mangaLink = readerWrap.querySelector("a.reader--header-manga");
+    if (mangaLink) {
+      let block = mangaLink.parentElement;
+      while (block && block.parentElement && block.parentElement !== readerWrap) {
+        if (block.classList.contains("reader--header") || block.tagName === "HEADER") {
+          break;
+        }
+        block = block.parentElement;
+      }
+      if (block && block.parentNode) {
+        return { mode: "after", el: block, container: readerWrap };
+      }
+    }
+
+    const firstPage = readerWrap.querySelector("div.md--page");
+    if (firstPage && firstPage.parentNode) {
+      return { mode: "before", el: firstPage, container: readerWrap };
+    }
+
+    return { mode: "prepend", el: readerWrap, container: readerWrap };
+  }
+
+  function findMangaDexTitleAnchor() {
+    const content = document.querySelector("div.md-content");
+    if (!content) return null;
+
+    const chapterList =
+      content.querySelector("[class*='chapter-list']") ||
+      content.querySelector("a[href^='/chapter/']")?.closest("div.flex.flex-col");
+    if (chapterList && chapterList.parentNode) {
+      return { mode: "before", el: chapterList, container: content };
+    }
+
+    const layout = content.querySelector("div.layout-container, div.page-container");
+    if (layout) {
+      return { mode: "prepend", el: layout, container: content };
+    }
+
+    return { mode: "prepend", el: content, container: content };
+  }
+
+  function insertPanelAtAnchor(panel, anchor) {
+    if (anchor && anchor.el && anchor.el.parentNode) {
+      if (anchor.mode === "after") {
+        anchor.el.parentNode.insertBefore(panel, anchor.el.nextSibling);
+      } else if (anchor.mode === "before") {
+        anchor.el.parentNode.insertBefore(panel, anchor.el);
+      } else {
+        anchor.el.prepend(panel);
+      }
+    } else if (anchor && anchor.el && anchor.mode === "prepend") {
+      anchor.el.prepend(panel);
+    } else {
+      document.body.prepend(panel);
+    }
+  }
+
+  function startMdReattachObserver(panel, findAnchorFn, routeKey) {
+    if (mdReattachObserver) {
+      mdReattachObserver.disconnect();
+      mdReattachObserver = null;
+    }
+    const target = document.querySelector("div.md-content") || document.body;
+    if (!target) return;
+    mdReattachObserver = new MutationObserver(() => {
+      if (instanceAborted || activeMdRouteKey !== routeKey) return;
+      if (!document.body.contains(panel)) {
+        const nextAnchor = findAnchorFn();
+        if (nextAnchor) {
+          insertPanelAtAnchor(panel, nextAnchor);
+        }
+      }
+    });
+    mdReattachObserver.observe(target, { childList: true, subtree: true });
+  }
+
+  async function initCommonMangaDexPanelState(panel, metaForPreview) {
+    let s = {};
+    try {
+      const stored = await safeStorageGet(["harvesterSettings"]);
+      s = stored.harvesterSettings || {};
+    } catch {
+      s = {};
+    }
+    if (instanceAborted || !uiEls) return s;
+
+    const curMode = s.saveMode === "picker" ? "folder" : (s.saveMode || "folder");
+    state.lastSaveMode = curMode;
+    uiEls.modeSelect.value = curMode;
+    uiEls.qualitySelect.value = s.quality === "original" ? "original" : "webp";
+
+    if (metaForPreview && uiEls.folderPreview) {
+      const previewSubfolder = resolveMetaFolderPath(metaForPreview, s.folderTemplate || "{title}");
+      uiEls.folderPreview.textContent = `Папка: ${previewSubfolder}`;
+      uiEls.folderPreview.title = previewSubfolder;
+    }
+
+    const dirStatus = await querySavedDirPermissionStatus().catch(() => ({
+      state: "missing",
+      name: "",
+      handle: null
+    }));
+    if (instanceAborted || !uiEls) return s;
+
+    state.folderPermission = dirStatus.state;
+    if (dirStatus.handle) {
+      state.rootDirHandle = dirStatus.handle;
+    }
+    updateFolderBtnLabel(dirStatus.name, dirStatus.state);
+    return s;
+  }
+
+  function wireCommonPanelControls(panel, getStartOptions) {
+    uiEls = {
+      badgeMeta: panel.querySelector("#mhs-badge-meta"),
+      existingBadge: panel.querySelector("#mhs-badge-existing"),
+      folderPreview: panel.querySelector("#mhs-folder-preview"),
+      startInput: panel.querySelector("#mhs-start"),
+      endInput: panel.querySelector("#mhs-end"),
+      modeSelect: panel.querySelector("#mhs-mode"),
+      pickDirBtn: panel.querySelector("#mhs-btn-pickdir"),
+      qualitySelect: panel.querySelector("#mhs-quality"),
+      startBtn: panel.querySelector("#mhs-btn-start"),
+      pauseBtn: panel.querySelector("#mhs-btn-pause"),
+      cancelBtn: panel.querySelector("#mhs-btn-cancel"),
+      openFolderBtn: panel.querySelector("#mhs-btn-openfolder"),
+      progressWrap: panel.querySelector("#mhs-progress-wrap"),
+      progressFill: panel.querySelector("#mhs-progress-fill"),
+      statusLabel: panel.querySelector("#mhs-status-text"),
+      counterLabel: panel.querySelector("#mhs-counter-text")
+    };
+
+    const saveInlineSelects = async () => {
+      try {
+        const currentStored = await safeStorageGet(["harvesterSettings"]);
+        await safeStorageSet({
+          harvesterSettings: {
+            ...(currentStored.harvesterSettings || {}),
+            saveMode: uiEls.modeSelect.value,
+            quality: uiEls.qualitySelect.value
+          }
+        });
+      } catch {
+        // ignore
+      }
+    };
+    uiEls.modeSelect.addEventListener("change", saveInlineSelects);
+    uiEls.qualitySelect.addEventListener("change", saveInlineSelects);
+
+    uiEls.pickDirBtn.addEventListener("click", async () => {
+      try {
+        const forceNew =
+          state.folderPermission === "granted" ||
+          state.folderPermission === "missing" ||
+          state.folderPermission === "resync_needed";
+        const handle = await ensureBaseDirectoryHandle(forceNew);
+        state.rootDirHandle = handle;
+        state.folderPermission = "granted";
+        updateFolderBtnLabel(handle.name, "granted");
+
+        const resolvedFullPath = await ensureExplorerPathSyncedForHandle(handle, true);
+        const curSettingsRes = await safeStorageGet(["harvesterSettings"]);
+        const tpl = curSettingsRes?.harvesterSettings?.folderTemplate || "{title}";
+
+        if (mdTitleState.active) {
+          await refreshMdTitleExistingStatuses(tpl);
+        } else {
+          await refreshExistingStatusOnPanel(tpl);
+        }
+
+        if (state.existingStatus === "none") {
+          if (resolvedFullPath) {
+            syncUI(
+              `Базовая папка активна: "${resolvedFullPath}" (путь для Проводника определён автоматически).`
+            );
+          } else {
+            syncUI(`Базовая папка активна: "${handle.name}".`);
+          }
+        }
+      } catch (err) {
+        if (err && err.name !== "AbortError") {
+          syncUI(`Не удалось выбрать папку: ${err.message || String(err)}`);
+        }
+      }
+    });
+
+    uiEls.openFolderBtn.addEventListener("click", () => {
+      handleOpenDownloadedFolder();
+    });
+
+    uiEls.startBtn.addEventListener("click", async (e) => {
+      if (state.running) return;
+      const forceRedownload = Boolean(e.shiftKey);
+      const chosenMode = uiEls.modeSelect.value;
+      let rootHandle = null;
+      if (chosenMode === "folder") {
+        try {
+          const forceNew = state.folderPermission === "resync_needed";
+          const knownMissing = !state.rootDirHandle && state.folderPermission === "missing";
+          syncUI("Выберите или подтвердите базовую папку...", true);
+          rootHandle = await ensureBaseDirectoryHandle(forceNew, knownMissing);
+          state.rootDirHandle = rootHandle;
+          state.folderPermission = "granted";
+          updateFolderBtnLabel(rootHandle.name, "granted");
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            syncUI("Выбор папки отменён.", true);
+          } else if (err && err.message === "NEED_USER_GESTURE_ON_PAGE") {
+            highlightButton(
+              uiEls.pickDirBtn,
+              "Нажмите «📁 Выбрать базовую папку» (или выберите формат .CBZ / .ZIP), чтобы разрешить запись."
+            );
+          } else {
+            syncUI(`Не удалось выбрать папку: ${err?.message || String(err)}`, true);
+          }
+          return;
+        }
+      }
+
+      const opts = typeof getStartOptions === "function" ? getStartOptions() : {};
+      startHarvest(
+        {
+          ...opts,
+          saveMode: chosenMode,
+          quality: uiEls.qualitySelect.value
+        },
+        rootHandle,
+        forceRedownload
+      ).catch((err) => {
+        console.error("[ExManga Harvester] Непредвиденная ошибка запуска:", err);
+        syncUI(`Ошибка запуска: ${err?.message || String(err)}`, true);
+      });
+    });
+
+    uiEls.pauseBtn.addEventListener("click", () => {
+      if (!state.running) return;
+      state.paused = !state.paused;
+      syncUI(state.paused ? "На паузе" : "Продолжение загрузки...");
+    });
+
+    uiEls.cancelBtn.addEventListener("click", () => {
+      if (!state.running) return;
+      state.cancelled = true;
+      state.paused = false;
+      syncUI("Отмена загрузки...");
+    });
+  }
+
+  async function mountMangaDexChapterPanel(route, allowBodyFallback = false) {
+    if (instanceAborted || !document.body) return false;
+    const anchor = findMangaDexChapterAnchor();
+    if (!anchor && !allowBodyFallback) return false;
+
+    const mountSeq = ++activeMdRouteMountSeq;
+    mdTitleState.active = false;
+    mdTitleState.chapters = [];
+    mdTitleState.selectedIds.clear();
+    mdTitleState.statusById.clear();
+
+    const oldPanel = document.getElementById("mhs-root-panel");
+    if (oldPanel) oldPanel.remove();
+
+    const initialMeta = detectPageMetadata();
+    state.meta = initialMeta;
+    state.existingStatus = "none";
+    state.existingCount = 0;
+    state.current = 0;
+    state.total = 0;
+    state.statusText = "Загрузка метаданных главы MangaDex...";
+
+    const panel = document.createElement("div");
+    panel.id = "mhs-root-panel";
+    panel.className = "mhs-panel mhs-mangadex-panel";
+    panel.innerHTML = `
+      <div class="mhs-header">
+        <div class="mhs-title">
+          <span>ExManga Harvester v2.3.0</span>
+          <span class="mhs-badge" id="mhs-badge-meta">MangaDex • Загрузка...</span>
+          <span class="mhs-badge" id="mhs-badge-existing" style="display:none;"></span>
+        </div>
+        <div class="mhs-folder-preview" id="mhs-folder-preview">Папка: ...</div>
+      </div>
+      <div class="mhs-controls">
+        <div class="mhs-field">
+          <label>Страницы:</label>
+          <input type="number" class="mhs-input" id="mhs-start" min="1" value="${initialMeta.startPage || 1}" />
+          <span>—</span>
+          <input type="number" class="mhs-input" id="mhs-end" min="1" value="1" />
+        </div>
+        <div class="mhs-field">
+          <label>Формат:</label>
+          <select class="mhs-select" id="mhs-mode">
+            <option value="folder">В папку &lt;Манга/Глава&gt;</option>
+            <option value="cbz">Архив .CBZ</option>
+            <option value="zip">Архив .ZIP</option>
+          </select>
+        </div>
+        <div class="mhs-field">
+          <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-btn-pickdir"></button>
+        </div>
+        <div class="mhs-field">
+          <label>Качество:</label>
+          <select class="mhs-select" id="mhs-quality">
+            <option value="webp">Сжатый (Data Saver)</option>
+            <option value="original">Оригинал (Full)</option>
+          </select>
+        </div>
+        <div class="mhs-actions">
+          <button class="mhs-btn mhs-btn-primary" id="mhs-btn-start" disabled>Загрузка...</button>
+          <button class="mhs-btn mhs-btn-secondary" id="mhs-btn-pause" disabled>Пауза</button>
+          <button class="mhs-btn mhs-btn-danger" id="mhs-btn-cancel" disabled>Отмена</button>
+          <button class="mhs-btn mhs-btn-secondary" id="mhs-btn-openfolder" title="Открыть папку с этой мангой в Проводнике Windows">📂 Открыть папку</button>
+        </div>
+      </div>
+      <div class="mhs-progress-wrap active" id="mhs-progress-wrap">
+        <div class="mhs-progress-bar-bg">
+          <div class="mhs-progress-bar-fill" id="mhs-progress-fill"></div>
+        </div>
+        <div class="mhs-status-line">
+          <span id="mhs-status-text">Загрузка метаданных главы MangaDex...</span>
+          <span id="mhs-counter-text"></span>
+        </div>
+      </div>
+    `;
+
+    insertPanelAtAnchor(panel, anchor);
+    wireCommonPanelControls(panel, () => ({
+      startPage: Number(uiEls?.startInput?.value || 1),
+      endPage: Number(uiEls?.endInput?.value || state.meta?.totalPages || 1)
+    }));
+    updateFolderBtnLabel("", "missing");
+    startMdReattachObserver(panel, findMangaDexChapterAnchor, route.routeKey);
+
+    try {
+      const settings = await initCommonMangaDexPanelState(panel, null);
+      const chapterMeta = await MD.fetchChapterMeta(
+        route.chapterId,
+        route.startPage,
+        mdFetchJsonViaContentOrBg
+      );
+      if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
+
+      state.meta = chapterMeta;
+      const langTag = (chapterMeta.translatedLanguage || "en").toUpperCase();
+      uiEls.badgeMeta.textContent = `MangaDex • ${chapterMeta.chapterFolderName} • ${chapterMeta.totalPages} стр. • ${langTag}`;
+
+      const previewPath = resolveMetaFolderPath(chapterMeta, settings?.folderTemplate || "{title}");
+      uiEls.folderPreview.textContent = `Папка: ${previewPath}`;
+      uiEls.folderPreview.title = previewPath;
+      state.lastMatchedSubpath = previewPath;
+
+      if (chapterMeta.isExternal || chapterMeta.isUnavailable || chapterMeta.totalPages <= 0) {
+        uiEls.startBtn.disabled = true;
+        uiEls.startBtn.textContent = "Недоступно";
+        syncUI(
+          chapterMeta.externalUrl
+            ? `Глава размещена на внешнем сайте (${chapterMeta.externalUrl}) — скачивание с MangaDex невозможно.`
+            : "В этой главе нет доступных страниц на MangaDex.",
+          true
+        );
+        return true;
+      }
+
+      uiEls.startInput.max = String(chapterMeta.totalPages);
+      uiEls.startInput.value = String(Math.min(chapterMeta.totalPages, chapterMeta.startPage || 1));
+      uiEls.endInput.max = String(chapterMeta.totalPages);
+      uiEls.endInput.value = String(chapterMeta.totalPages);
+      uiEls.startBtn.disabled = false;
+      uiEls.startBtn.textContent = "Скачать";
+      syncUI("Готов к работе", false);
+
+      await refreshExistingStatusOnPanel(settings?.folderTemplate || "{title}");
+    } catch (err) {
+      if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
+      syncUI(`Ошибка загрузки главы MangaDex: ${err?.message || String(err)}`, true);
+    }
+
+    return true;
+  }
+
+  function updateMdChapterRowStatusUI(chapterId) {
+    const panel = document.getElementById("mhs-root-panel");
+    if (!panel) return;
+    const row = panel.querySelector(`.mhs-md-chapter-row[data-ch-id="${chapterId}"]`);
+    if (!row) return;
+    const statusEl = row.querySelector(".mhs-md-ch-status");
+    if (!statusEl) return;
+    const info = mdTitleState.statusById.get(chapterId);
+    if (!info) {
+      statusEl.className = "mhs-md-ch-status";
+      statusEl.textContent = "";
+      return;
+    }
+    statusEl.className = `mhs-md-ch-status ${info.state === "ok" ? "ok" : info.state === "err" ? "err" : info.state === "partial" || info.state === "warn" ? "warn" : ""}`;
+    statusEl.textContent = info.text || "";
+  }
+
+  function getFilteredMdChapters() {
+    if (!mdTitleState.active) return [];
+    const lang = mdTitleState.selectedLang;
+    if (!lang || lang === "__all__") return mdTitleState.chapters;
+    return mdTitleState.chapters.filter((ch) => ch.translatedLanguage === lang);
+  }
+
+  function renderMdChapterList() {
+    const panel = document.getElementById("mhs-root-panel");
+    if (!panel) return;
+    const listEl = panel.querySelector("#mhs-md-chapter-list");
+    if (!listEl) return;
+
+    const visible = getFilteredMdChapters();
+    listEl.innerHTML = "";
+    if (visible.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "mhs-md-empty";
+      empty.textContent = "Для выбранного языка главы не найдены.";
+      listEl.appendChild(empty);
+      applyExistingBadgeUI();
+      return;
+    }
+
+    visible.forEach((ch, idx) => {
+      const row = document.createElement("label");
+      row.className = `mhs-md-chapter-row${ch.isExternal || ch.pages <= 0 ? " mhs-md-external" : ""}`;
+      row.dataset.chId = ch.chapterId;
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.disabled = Boolean(ch.isExternal || ch.pages <= 0);
+      cb.checked = !cb.disabled && mdTitleState.selectedIds.has(ch.chapterId);
+      cb.addEventListener("click", (ev) => {
+        if (ev.shiftKey && mdTitleState.lastClickedIndex >= 0) {
+          const from = Math.min(mdTitleState.lastClickedIndex, idx);
+          const to = Math.max(mdTitleState.lastClickedIndex, idx);
+          const targetChecked = cb.checked;
+          for (let i = from; i <= to; i++) {
+            const item = visible[i];
+            if (!item || item.isExternal || item.pages <= 0) continue;
+            if (targetChecked) mdTitleState.selectedIds.add(item.chapterId);
+            else mdTitleState.selectedIds.delete(item.chapterId);
+          }
+          renderMdChapterList();
+          return;
+        }
+        mdTitleState.lastClickedIndex = idx;
+        if (cb.checked) mdTitleState.selectedIds.add(ch.chapterId);
+        else mdTitleState.selectedIds.delete(ch.chapterId);
+        applyExistingBadgeUI();
+      });
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "mhs-md-chapter-main";
+      titleSpan.textContent = ch.chapterFolderName;
+      titleSpan.title = ch.chapterFolderName;
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "mhs-md-chapter-meta";
+
+      if (ch.scanlationGroups.length > 0 || ch.uploader) {
+        const grp = document.createElement("span");
+        grp.textContent = ch.scanlationGroups[0] || ch.uploader;
+        grp.style.maxWidth = "150px";
+        grp.style.overflow = "hidden";
+        grp.style.textOverflow = "ellipsis";
+        grp.style.whiteSpace = "nowrap";
+        metaSpan.appendChild(grp);
+      }
+
+      const langPill = document.createElement("span");
+      langPill.className = "mhs-md-pill";
+      langPill.textContent = ch.translatedLanguage || "?";
+      metaSpan.appendChild(langPill);
+
+      const pagesSpan = document.createElement("span");
+      pagesSpan.textContent = ch.isExternal ? "Внешняя" : `${ch.pages} стр.`;
+      metaSpan.appendChild(pagesSpan);
+
+      const statusEl = document.createElement("span");
+      const stInfo = mdTitleState.statusById.get(ch.chapterId);
+      if (ch.isExternal) {
+        statusEl.className = "mhs-md-ch-status warn";
+        statusEl.textContent = "🔗 Сайт";
+      } else if (stInfo) {
+        statusEl.className = `mhs-md-ch-status ${stInfo.state === "ok" ? "ok" : stInfo.state === "err" ? "err" : stInfo.state === "partial" || stInfo.state === "warn" ? "warn" : ""}`;
+        statusEl.textContent = stInfo.text;
+      } else {
+        statusEl.className = "mhs-md-ch-status";
+      }
+
+      row.appendChild(cb);
+      row.appendChild(titleSpan);
+      row.appendChild(metaSpan);
+      row.appendChild(statusEl);
+      listEl.appendChild(row);
+    });
+
+    applyExistingBadgeUI();
+  }
+
+  async function refreshMdTitleExistingStatuses(folderTemplate) {
+    if (!mdTitleState.active || !mdTitleState.mangaMeta) return;
+    const dirStatus = await querySavedDirPermissionStatus().catch(() => ({
+      state: "missing",
+      name: "",
+      handle: null
+    }));
+    state.folderPermission = dirStatus.state;
+    if (dirStatus.handle) state.rootDirHandle = dirStatus.handle;
+    updateFolderBtnLabel(dirStatus.name, dirStatus.state);
+
+    if (dirStatus.state !== "granted" || !dirStatus.handle) return;
+
+    const mangaFolder = MD.buildMangaDexMangaFolder(
+      folderTemplate || "{title}",
+      mdTitleState.mangaMeta.mangaId,
+      mdTitleState.mangaMeta.title
+    );
+    const mangaSub = await findExistingMangaSubfolderHandle(
+      dirStatus.handle,
+      mangaFolder,
+      "",
+      "",
+      false
+    );
+    if (!mangaSub || !mangaSub.handle) return;
+
+    const existingEntries = new Map();
+    try {
+      for await (const [name, entry] of mangaSub.handle.entries()) {
+        existingEntries.set(name, entry);
+      }
+    } catch {
+      return;
+    }
+
+    for (const ch of mdTitleState.chapters) {
+      if (ch.isExternal) continue;
+      const folderEntry = existingEntries.get(ch.chapterFolderName);
+      if (folderEntry && folderEntry.kind === "directory") {
+        const pagesMap = await scanExistingPagePrefixes(folderEntry);
+        const exactCount = ch.pages > 0 ? countPagesInRange(pagesMap, 1, ch.pages) : pagesMap.size;
+        if (ch.pages > 0 && exactCount >= ch.pages) {
+          mdTitleState.statusById.set(ch.chapterId, { state: "ok", text: "✅ В папке" });
+          continue;
+        }
+        if (pagesMap.size > 0) {
+          mdTitleState.statusById.set(ch.chapterId, {
+            state: "partial",
+            text: `⚠️ ${exactCount || pagesMap.size}/${ch.pages}`
+          });
+          continue;
+        }
+      }
+      const cbzEntry =
+        existingEntries.get(`${ch.chapterFolderName}.cbz`) ||
+        existingEntries.get(`${ch.chapterFolderName}.zip`);
+      if (cbzEntry && cbzEntry.kind === "file") {
+        mdTitleState.statusById.set(ch.chapterId, { state: "ok", text: "✅ Архив" });
+      }
+    }
+
+    if (mdTitleState.active) {
+      renderMdChapterList();
+    }
+  }
+
+  async function mountMangaDexTitlePanel(route, allowBodyFallback = false) {
+    if (instanceAborted || !document.body) return false;
+    const anchor = findMangaDexTitleAnchor();
+    if (!anchor && !allowBodyFallback) return false;
+
+    const mountSeq = ++activeMdRouteMountSeq;
+    mdTitleState.active = true;
+    mdTitleState.mangaMeta = null;
+    mdTitleState.chapters = [];
+    mdTitleState.languages = [];
+    mdTitleState.selectedLang = "";
+    mdTitleState.selectedIds.clear();
+    mdTitleState.statusById.clear();
+    mdTitleState.lastClickedIndex = -1;
+
+    const oldPanel = document.getElementById("mhs-root-panel");
+    if (oldPanel) oldPanel.remove();
+
+    const initialMeta = detectPageMetadata();
+    state.meta = initialMeta;
+    state.existingStatus = "none";
+    state.existingCount = 0;
+    state.current = 0;
+    state.total = 0;
+    state.statusText = "Загрузка списка глав с MangaDex API...";
+
+    const panel = document.createElement("div");
+    panel.id = "mhs-root-panel";
+    panel.className = "mhs-panel mhs-mangadex-panel";
+    panel.innerHTML = `
+      <div class="mhs-header">
+        <div class="mhs-title">
+          <span>ExManga Harvester v2.3.0</span>
+          <span class="mhs-badge" id="mhs-badge-meta">MangaDex • Загрузка глав...</span>
+          <span class="mhs-badge" id="mhs-badge-existing" style="display:none;"></span>
+        </div>
+        <div class="mhs-folder-preview" id="mhs-folder-preview">Папка: ...</div>
+      </div>
+      <div class="mhs-md-toolbar">
+        <div class="mhs-field">
+          <label>Язык:</label>
+          <select class="mhs-select" id="mhs-md-lang"></select>
+        </div>
+        <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-md-sel-all">Все</button>
+        <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-md-sel-missing">Нескачанные</button>
+        <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-md-sel-none">Снять</button>
+        <div class="mhs-field" style="margin-left:auto;">
+          <label>Главы:</label>
+          <input type="number" class="mhs-input" id="mhs-md-ch-from" step="any" placeholder="От" style="width:58px;" />
+          <span>—</span>
+          <input type="number" class="mhs-input" id="mhs-md-ch-to" step="any" placeholder="До" style="width:58px;" />
+          <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-md-apply-range">Выбрать</button>
+        </div>
+      </div>
+      <div class="mhs-md-chapter-list" id="mhs-md-chapter-list">
+        <div class="mhs-md-empty">Загрузка списка глав с MangaDex...</div>
+      </div>
+      <div class="mhs-controls">
+        <div class="mhs-field">
+          <label>Формат:</label>
+          <select class="mhs-select" id="mhs-mode">
+            <option value="folder">В папку &lt;Манга/Глава&gt;</option>
+            <option value="cbz">.CBZ (по главам)</option>
+            <option value="zip">.ZIP (по главам)</option>
+          </select>
+        </div>
+        <div class="mhs-field">
+          <button type="button" class="mhs-btn mhs-btn-secondary" id="mhs-btn-pickdir"></button>
+        </div>
+        <div class="mhs-field">
+          <label>Качество:</label>
+          <select class="mhs-select" id="mhs-quality">
+            <option value="webp">Сжатый (Data Saver)</option>
+            <option value="original">Оригинал (Full)</option>
+          </select>
+        </div>
+        <div class="mhs-actions">
+          <button class="mhs-btn mhs-btn-primary" id="mhs-btn-start" disabled>Скачать</button>
+          <button class="mhs-btn mhs-btn-secondary" id="mhs-btn-pause" disabled>Пауза</button>
+          <button class="mhs-btn mhs-btn-danger" id="mhs-btn-cancel" disabled>Отмена</button>
+          <button class="mhs-btn mhs-btn-secondary" id="mhs-btn-openfolder" title="Открыть папку с этой мангой в Проводнике Windows">📂 Открыть папку</button>
+        </div>
+      </div>
+      <div class="mhs-progress-wrap active" id="mhs-progress-wrap">
+        <div class="mhs-progress-bar-bg">
+          <div class="mhs-progress-bar-fill" id="mhs-progress-fill"></div>
+        </div>
+        <div class="mhs-status-line">
+          <span id="mhs-status-text">Загрузка списка глав с MangaDex API...</span>
+          <span id="mhs-counter-text"></span>
+        </div>
+      </div>
+    `;
+
+    insertPanelAtAnchor(panel, anchor);
+    wireCommonPanelControls(panel, () => ({}));
+    updateFolderBtnLabel("", "missing");
+    startMdReattachObserver(panel, findMangaDexTitleAnchor, route.routeKey);
+
+    const langSelect = panel.querySelector("#mhs-md-lang");
+    const btnSelAll = panel.querySelector("#mhs-md-sel-all");
+    const btnSelMissing = panel.querySelector("#mhs-md-sel-missing");
+    const btnSelNone = panel.querySelector("#mhs-md-sel-none");
+    const chFromInput = panel.querySelector("#mhs-md-ch-from");
+    const chToInput = panel.querySelector("#mhs-md-ch-to");
+    const btnApplyRange = panel.querySelector("#mhs-md-apply-range");
+
+    langSelect.addEventListener("change", () => {
+      mdTitleState.selectedLang = langSelect.value;
+      mdTitleState.selectedIds.clear();
+      for (const ch of getFilteredMdChapters()) {
+        if (!ch.isExternal && ch.pages > 0) {
+          mdTitleState.selectedIds.add(ch.chapterId);
+        }
+      }
+      renderMdChapterList();
+    });
+
+    btnSelAll.addEventListener("click", () => {
+      for (const ch of getFilteredMdChapters()) {
+        if (!ch.isExternal && ch.pages > 0) mdTitleState.selectedIds.add(ch.chapterId);
+      }
+      renderMdChapterList();
+    });
+
+    btnSelMissing.addEventListener("click", () => {
+      mdTitleState.selectedIds.clear();
+      for (const ch of getFilteredMdChapters()) {
+        if (ch.isExternal || ch.pages <= 0) continue;
+        const st = mdTitleState.statusById.get(ch.chapterId);
+        if (!st || st.state !== "ok") {
+          mdTitleState.selectedIds.add(ch.chapterId);
+        }
+      }
+      renderMdChapterList();
+    });
+
+    btnSelNone.addEventListener("click", () => {
+      mdTitleState.selectedIds.clear();
+      renderMdChapterList();
+    });
+
+    btnApplyRange.addEventListener("click", () => {
+      const fromVal = chFromInput.value !== "" ? Number(chFromInput.value) : -Infinity;
+      const toVal = chToInput.value !== "" ? Number(chToInput.value) : Infinity;
+      mdTitleState.selectedIds.clear();
+      for (const ch of getFilteredMdChapters()) {
+        if (ch.isExternal || ch.pages <= 0) continue;
+        const num = Number.parseFloat(ch.chapter || "");
+        if (Number.isFinite(num) && num >= fromVal && num <= toVal) {
+          mdTitleState.selectedIds.add(ch.chapterId);
+        }
+      }
+      renderMdChapterList();
+    });
+
+    try {
+      const settings = await initCommonMangaDexPanelState(panel, null);
+      const data = await MD.fetchMangaWithChapters(
+        route.mangaId,
+        mdFetchJsonViaContentOrBg,
+        (loaded, total) => {
+          if (mountSeq === activeMdRouteMountSeq) {
+            syncUI(`Загрузка глав: ${loaded}${total ? ` / ${total}` : ""}...`, true);
+          }
+        }
+      );
+      if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
+
+      mdTitleState.mangaMeta = data.mangaMeta;
+      mdTitleState.chapters = data.chapters;
+      mdTitleState.languages = data.languages;
+
+      const titleMeta = {
+        ...data.mangaMeta,
+        mode: "md_title",
+        gid: `md_title:${data.mangaMeta.mangaId}`,
+        totalPages: data.chapters.length,
+        startPage: 1
+      };
+      state.meta = titleMeta;
+
+      const previewPath = resolveMetaFolderPath(titleMeta, settings?.folderTemplate || "{title}");
+      uiEls.folderPreview.textContent = `Папка: ${previewPath}/<Глава>`;
+      uiEls.folderPreview.title = `${previewPath}/<Глава>`;
+      state.lastMatchedSubpath = previewPath;
+
+      uiEls.badgeMeta.textContent = `MangaDex • ${data.chapters.length} глав`;
+
+      langSelect.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "__all__";
+      allOpt.textContent = `Все (${data.chapters.length})`;
+      langSelect.appendChild(allOpt);
+      for (const l of data.languages) {
+        const opt = document.createElement("option");
+        opt.value = l.code;
+        opt.textContent = `${l.code.toUpperCase()} (${l.count})`;
+        langSelect.appendChild(opt);
+      }
+
+      const prefLang = MD.readPreferredMangaDexLanguage();
+      const hasPref = data.languages.some((l) => l.code === prefLang);
+      const hasEn = data.languages.some((l) => l.code === "en");
+      mdTitleState.selectedLang = hasPref
+        ? prefLang
+        : hasEn
+          ? "en"
+          : data.languages[0]?.code || "__all__";
+      langSelect.value = mdTitleState.selectedLang;
+
+      for (const ch of getFilteredMdChapters()) {
+        if (!ch.isExternal && ch.pages > 0) {
+          mdTitleState.selectedIds.add(ch.chapterId);
+        }
+      }
+
+      await refreshMdTitleExistingStatuses(settings?.folderTemplate || "{title}");
+      renderMdChapterList();
+      syncUI("Готов к работе", false);
+    } catch (err) {
+      if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
+      syncUI(`Ошибка загрузки списка глав: ${err?.message || String(err)}`, true);
+    }
+
+    return true;
+  }
+
+  function mountMangaDexForCurrentRoute(allowBodyFallback = false) {
+    if (instanceAborted || !MD) return;
+    const route = MD.parseMangaDexRoute(window.location.pathname);
+    const nextKey = route ? route.routeKey : "";
+
+    if (!route) {
+      activeMdRouteKey = "";
+      if (!state.running) {
+        mdTitleState.active = false;
+        if (mdReattachObserver) {
+          mdReattachObserver.disconnect();
+          mdReattachObserver = null;
+        }
+        const existingPanel = document.getElementById("mhs-root-panel");
+        if (existingPanel) existingPanel.remove();
+        uiEls = null;
+        state.meta = null;
+      }
+      return;
+    }
+
+    if (nextKey === activeMdRouteKey && document.getElementById("mhs-root-panel")) {
+      if (route.type === "chapter" && !state.running && state.meta && uiEls?.startInput) {
+        state.meta.startPage = route.startPage;
+        uiEls.startInput.value = String(
+          Math.min(state.meta.totalPages || route.startPage, route.startPage)
+        );
+      }
+      return;
+    }
+
+    if (state.running) {
+      return;
+    }
+
+    activeMdRouteKey = nextKey;
+    if (mountObserver) {
+      mountObserver.disconnect();
+      mountObserver = null;
+    }
+
+    const tryMount = async (allowFallback) => {
+      if (instanceAborted || activeMdRouteKey !== nextKey) return false;
+      return route.type === "chapter"
+        ? mountMangaDexChapterPanel(route, allowFallback)
+        : mountMangaDexTitlePanel(route, allowFallback);
+    };
+
+    tryMount(allowBodyFallback).then((mounted) => {
+      if (mounted || instanceAborted || activeMdRouteKey !== nextKey) return;
+      let settled = false;
+      const finishRetry = (allowFallback) => {
+        if (settled || instanceAborted || activeMdRouteKey !== nextKey) return;
+        tryMount(allowFallback)
+          .then((ok) => {
+            if (ok) {
+              settled = true;
+              if (mountObserver) {
+                mountObserver.disconnect();
+                mountObserver = null;
+              }
+            }
+          })
+          .catch(() => {});
+      };
+
+      if (document.documentElement) {
+        mountObserver = new MutationObserver(() => {
+          const anchor =
+            route.type === "chapter" ? findMangaDexChapterAnchor() : findMangaDexTitleAnchor();
+          if (anchor) finishRetry(false);
+        });
+        mountObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+
+      setTimeout(() => {
+        if (!settled && !instanceAborted && activeMdRouteKey === nextKey) {
+          finishRetry(true);
+        }
+      }, 3000);
+
+      setTimeout(() => {
+        if (mountObserver) {
+          mountObserver.disconnect();
+          mountObserver = null;
+        }
+      }, 10000);
+    });
+  }
+
+  function startMangaDexRouteWatcher() {
+    if (instanceAborted || !MD) return;
+    mountMangaDexForCurrentRoute(false);
+
+    mdRouteCheckHandler = () => {
+      if (!instanceAborted) mountMangaDexForCurrentRoute(false);
+    };
+    window.addEventListener("popstate", mdRouteCheckHandler);
+    window.addEventListener("hashchange", mdRouteCheckHandler);
+    mdRouteWatcherTimer = setInterval(mdRouteCheckHandler, 500);
+  }
+
   const onStorageChanged = (changes, areaName) => {
     if (instanceAborted || areaName !== "local" || !changes.harvesterSettings || !uiEls) return;
     const ns = changes.harvesterSettings.newValue || {};
@@ -1924,9 +3825,10 @@
       uiEls.qualitySelect.value = ns.quality === "original" ? "original" : "webp";
     }
     if (ns.folderTemplate && state.meta && uiEls.folderPreview) {
-      const previewSubfolder = buildFolderPath(ns.folderTemplate, state.meta.gid, state.meta.title);
-      uiEls.folderPreview.textContent = `Папка манги: ${previewSubfolder}`;
-      uiEls.folderPreview.title = previewSubfolder;
+      const previewSubfolder = resolveMetaFolderPath(state.meta, ns.folderTemplate);
+      const suffix = state.meta.mode === "md_title" ? "/<Глава>" : "";
+      uiEls.folderPreview.textContent = `${isMangaDex ? "Папка" : "Папка манги"}: ${previewSubfolder}${suffix}`;
+      uiEls.folderPreview.title = `${previewSubfolder}${suffix}`;
     }
     if (ns.needsFolderHandleSync) {
       state.folderPermission = "resync_needed";
@@ -1948,12 +3850,19 @@
     if (instanceAborted || !msg || !msg.action) return false;
 
     if (msg.action === "getPageStatus") {
+      if (isMangaDex && MD && !MD.parseMangaDexRoute(window.location.pathname) && !state.running) {
+        sendResponse({ supported: false });
+        return false;
+      }
       querySavedDirPermissionStatus().then((dirStatus) => {
         state.folderPermission = dirStatus.state;
         const meta = state.running ? state.meta || detectPageMetadata() : detectPageMetadata();
         state.meta = meta;
         sendResponse({
           supported: true,
+          isBatchTitle: Boolean(mdTitleState.active),
+          selectedChaptersCount: mdTitleState.active ? getSelectedMdChapters().length : 0,
+          totalChaptersCount: mdTitleState.active ? mdTitleState.chapters.length : 0,
           running: state.running,
           paused: state.paused,
           current: state.current,
@@ -1972,18 +3881,17 @@
 
     if (msg.action === "startFromPopup") {
       if (msg.options && uiEls) {
-        if (msg.options.startPage) uiEls.startInput.value = msg.options.startPage;
-        if (msg.options.endPage) uiEls.endInput.value = msg.options.endPage;
-        if (msg.options.saveMode) uiEls.modeSelect.value = msg.options.saveMode;
-        if (msg.options.quality) uiEls.qualitySelect.value = msg.options.quality;
-        if (msg.options.folderTemplate && state.meta) {
-          const previewSubfolder = buildFolderPath(
-            msg.options.folderTemplate,
-            state.meta.gid,
-            state.meta.title
-          );
-          uiEls.folderPreview.textContent = `Папка манги: ${previewSubfolder}`;
-          uiEls.folderPreview.title = previewSubfolder;
+        if (!mdTitleState.active) {
+          if (msg.options.startPage && uiEls.startInput) uiEls.startInput.value = msg.options.startPage;
+          if (msg.options.endPage && uiEls.endInput) uiEls.endInput.value = msg.options.endPage;
+        }
+        if (msg.options.saveMode && uiEls.modeSelect) uiEls.modeSelect.value = msg.options.saveMode;
+        if (msg.options.quality && uiEls.qualitySelect) uiEls.qualitySelect.value = msg.options.quality;
+        if (msg.options.folderTemplate && state.meta && uiEls.folderPreview) {
+          const previewSubfolder = resolveMetaFolderPath(state.meta, msg.options.folderTemplate);
+          const suffix = state.meta.mode === "md_title" ? "/<Глава>" : "";
+          uiEls.folderPreview.textContent = `${isMangaDex ? "Папка" : "Папка манги"}: ${previewSubfolder}${suffix}`;
+          uiEls.folderPreview.title = `${previewSubfolder}${suffix}`;
         }
       }
       startHarvest(msg.options || {}, null, Boolean(msg.forceRedownload));
@@ -2046,6 +3954,19 @@
         mountObserver.disconnect();
         mountObserver = null;
       }
+      if (mdReattachObserver) {
+        mdReattachObserver.disconnect();
+        mdReattachObserver = null;
+      }
+      if (mdRouteWatcherTimer) {
+        clearInterval(mdRouteWatcherTimer);
+        mdRouteWatcherTimer = null;
+      }
+      if (mdRouteCheckHandler) {
+        window.removeEventListener("popstate", mdRouteCheckHandler);
+        window.removeEventListener("hashchange", mdRouteCheckHandler);
+        mdRouteCheckHandler = null;
+      }
       try {
         if (isExtensionContextValid()) {
           chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -2060,6 +3981,10 @@
 
   function bootstrapPanel() {
     if (instanceAborted) return;
+    if (isMangaDex) {
+      startMangaDexRouteWatcher();
+      return;
+    }
     mountPanel(false)
       .then((mounted) => {
         if (mounted || instanceAborted) return;

@@ -1,5 +1,5 @@
 (() => {
-  // === ExManga Harvester Studio v2.2.2 — Упаковщик PKZIP (STORE + CRC32 + UTF-8) и ComicInfo.xml ===
+  // === ExManga Harvester Studio v2.3.0 — Упаковщик PKZIP (STORE + CRC32 + UTF-8) и ComicInfo.xml ===
   const CRC_TABLE = (() => {
     const t = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -98,34 +98,58 @@
   }
 
   function buildComicInfoXmlString(meta, syncToken = "") {
+    const isMd = meta.source === "mangadex";
     const tags = meta.tags || {};
-    const writer = [...(tags.artist || []), ...(tags.group || [])].join(", ");
-    const series = (tags.parody || []).join(", ") || meta.title;
+
+    const titleVal = isMd
+      ? meta.chapterTitle || meta.chapterFolderName || meta.rawTitle || meta.title
+      : meta.rawTitle || meta.title;
+    const series = isMd
+      ? meta.mangaRawTitle || meta.title
+      : (tags.parody || []).join(", ") || meta.title;
+    const writer = isMd
+      ? (meta.authors || []).join(", ") || (meta.scanlationGroups || []).join(", ")
+      : [...(tags.artist || []), ...(tags.group || [])].join(", ");
+    const penciller = isMd && Array.isArray(meta.artists) ? meta.artists.join(", ") : "";
+    const scanInfo =
+      isMd && Array.isArray(meta.scanlationGroups) ? meta.scanlationGroups.join(", ") : "";
     const characters = (tags.character || []).join(", ");
-    const genre = [...(tags.female || []), ...(tags.male || []), ...(tags.misc || [])].join(", ");
-    const langList = tags.language || [];
-    let langIso = "ja";
-    if (langList.includes("russian")) langIso = "ru";
-    else if (langList.includes("english")) langIso = "en";
-    else if (langList.includes("chinese")) langIso = "zh";
+    const genre = isMd
+      ? [...(tags.genre || []), ...(tags.theme || []), ...(tags.format || [])].join(", ")
+      : [...(tags.female || []), ...(tags.male || []), ...(tags.misc || [])].join(", ");
+
+    let langIso = meta.languageIso || "ja";
+    if (!meta.languageIso) {
+      const langList = tags.language || [];
+      if (langList.includes("russian")) langIso = "ru";
+      else if (langList.includes("english")) langIso = "en";
+      else if (langList.includes("chinese")) langIso = "zh";
+    }
 
     const currentHref =
       typeof window !== "undefined" && window.location ? window.location.href : "";
+    const noteId = isMd ? `MangaDex: ${meta.chapterId || meta.gid}` : `GID: ${meta.gid}`;
 
     const lines = [
       '<?xml version="1.0" encoding="utf-8"?>',
       '<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
-      `  <Title>${escapeXml(meta.rawTitle || meta.title)}</Title>`,
+      `  <Title>${escapeXml(titleVal)}</Title>`,
       `  <Series>${escapeXml(series)}</Series>`,
       meta.jpTitle ? `  <AlternateSeries>${escapeXml(meta.jpTitle)}</AlternateSeries>` : null,
+      meta.chapter ? `  <Number>${escapeXml(meta.chapter)}</Number>` : null,
+      meta.volume ? `  <Volume>${escapeXml(meta.volume)}</Volume>` : null,
+      meta.description ? `  <Summary>${escapeXml(meta.description)}</Summary>` : null,
+      meta.year ? `  <Year>${Number(meta.year)}</Year>` : null,
       writer ? `  <Writer>${escapeXml(writer)}</Writer>` : null,
+      penciller ? `  <Penciller>${escapeXml(penciller)}</Penciller>` : null,
       characters ? `  <Characters>${escapeXml(characters)}</Characters>` : null,
       genre ? `  <Genre>${escapeXml(genre)}</Genre>` : null,
+      scanInfo ? `  <ScanInformation>${escapeXml(scanInfo)}</ScanInformation>` : null,
       `  <PageCount>${Number(meta.totalPages || 0)}</PageCount>`,
       `  <LanguageISO>${escapeXml(langIso)}</LanguageISO>`,
       `  <Manga>YesAndRightToLeft</Manga>`,
       `  <Web>${escapeXml(meta.galleryUrl || currentHref)}</Web>`,
-      `  <Notes>Downloaded with ExManga Harvester Studio v2.2.2 (GID: ${meta.gid})</Notes>`,
+      `  <Notes>Downloaded with ExManga Harvester Studio v2.3.0 (${escapeXml(noteId)})</Notes>`,
       "</ComicInfo>",
       syncToken ? `<!-- mhs-sync:${syncToken} -->` : null
     ].filter(Boolean);

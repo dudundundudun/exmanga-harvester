@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""ExManga Harvester Studio v2.2.2 — Native Messaging Host for Windows Explorer."""
+"""ExManga Harvester Studio v2.3.0 — Native Messaging Host for Windows Explorer."""
 
+from collections import deque
+import ctypes
 import json
 import os
 import string
 import struct
 import subprocess
 import sys
+import time
 
 SKIP_DIRS = {
     "windows",
@@ -103,7 +106,12 @@ def locate_folder_by_marker(folder_name, marker_file, hint_roots=None):
     if os.name == "nt":
         for letter in string.ascii_uppercase:
             drive = f"{letter}:\\"
-            if os.path.isdir(drive):
+            try:
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(drive)
+            except Exception:
+                drive_type = 3
+            # 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED (пропускаем сетевые/CD-ROM диски)
+            if drive_type in (2, 3) and os.path.isdir(drive):
                 roots.append(drive)
 
     seen_roots = set()
@@ -122,12 +130,16 @@ def locate_folder_by_marker(folder_name, marker_file, hint_roots=None):
         if os.path.isdir(direct) and _has_marker(direct, marker_file):
             return direct
 
-    # Bounded BFS up to depth 3 across roots (skipping heavy system folders)
+    # Bounded BFS up to depth 3 across roots (skipping heavy system folders and with time/node guard)
     visited = set()
+    deadline = time.monotonic() + 8.0
+    max_visited = 25000
     for root in unique_roots:
-        queue = [(root, 0)]
+        queue = deque([(root, 0)])
         while queue:
-            curr, depth = queue.pop(0)
+            if time.monotonic() > deadline or len(visited) >= max_visited:
+                return None
+            curr, depth = queue.popleft()
             norm_curr = os.path.normcase(curr)
             if norm_curr in visited:
                 continue
@@ -225,7 +237,7 @@ def main():
         action = msg.get("action")
 
         if action == "ping":
-            send_message({"ok": True, "version": "2.2.2"})
+            send_message({"ok": True, "version": "2.3.0"})
             return
 
         if action == "openFolder":

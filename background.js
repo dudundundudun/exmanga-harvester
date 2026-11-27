@@ -1,4 +1,4 @@
-// ExManga Harvester Studio v2.2.2 — Фоновый сервис (Manifest V3 Service Worker)
+// ExManga Harvester Studio v2.3.0 — Фоновый сервис (Manifest V3 Service Worker)
 
 const NATIVE_HOST_NAME = "com.exmanga.harvester";
 
@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   fileTemplate: "{page_pad}_{orig_name}", // "{page_pad}" | "{page_pad}_{orig_name}"
   baseFolderFullPath: "",                 // Полный путь к базовой папке для Проводника Windows
   syncedHandleName: "",                   // Имя папки, привязанной через File System Access API
+  syncedHandlesByOrigin: {},              // Синхронизация handle по каждому origin (ExHentai/MangaDex)
   needsFolderHandleSync: false,           // Требуется ли перевыбор папки на странице после смены пути
   smartResume: true,                      // Пропускать уже скачанные файлы в папке
   includeComicInfo: true,                 // Добавлять ComicInfo.xml с метаданными и тегами
@@ -25,9 +26,13 @@ const TARGET_URL_PATTERNS = [
   "*://e-hentai.org/g/*",
   "*://e-hentai.org/s/*",
   "*://*.e-hentai.org/g/*",
-  "*://*.e-hentai.org/s/*"
+  "*://*.e-hentai.org/s/*",
+  "*://mangadex.org/*",
+  "*://www.mangadex.org/*"
 ];
 
+const SUPPORTED_INJECT_URL_RE =
+  /^https?:\/\/([^/]*\.)?(exhentai|e-hentai|mangadex)\.org(\/|$)/i;
 const TRUSTED_CREDENTIAL_HOST_RE = /(^|\.)(exhentai|e-hentai)\.org$/i;
 const IMAGE_FETCH_TIMEOUT_MS = 25000;
 
@@ -37,14 +42,22 @@ function isAllowedHttpUrl(rawUrl) {
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return false;
     }
-    const host = (parsed.hostname || "").toLowerCase();
+    const host = (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+    if (!host) return false;
     if (
       host === "localhost" ||
+      host.endsWith(".localhost") ||
       host === "0.0.0.0" ||
       host === "::1" ||
       host === "[::1]" ||
       /^127\./.test(host) ||
-      /^169\.254\./.test(host)
+      /^169\.254\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^0\./.test(host) ||
+      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) ||
+      /^\[?(fc|fd|fe80:|::ffff:)/i.test(host) ||
+      /^(0x[0-9a-f]+|\d+)$/i.test(host)
     ) {
       return false;
     }
@@ -254,7 +267,7 @@ async function reinjectOpenGalleryTabs() {
         });
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ["zip_builder.js", "parser.js", "content.js"]
+          files: ["zip_builder.js", "parser.js", "mangadex.js", "content.js"]
         });
       } catch {
         // Вкладка ещё грузится или недоступна
@@ -270,13 +283,17 @@ async function injectIntoTab(tabId) {
     return { ok: false, error: "Некорректный ID вкладки" };
   }
   try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !SUPPORTED_INJECT_URL_RE.test(String(tab.url || ""))) {
+      return { ok: false, error: "Вкладка не относится к поддерживаемым сайтам" };
+    }
     await chrome.scripting.insertCSS({
       target: { tabId },
       files: ["styles.css"]
     });
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["zip_builder.js", "parser.js", "content.js"]
+      files: ["zip_builder.js", "parser.js", "mangadex.js", "content.js"]
     });
     return { ok: true };
   } catch (err) {
@@ -319,8 +336,9 @@ async function fetchOnceWithTimeout(url, credentialsMode, timeoutMs = IMAGE_FETC
   }
 }
 
-async function fetchWithFallback(url, includeCreds) {
-  const isExDomain = canSendCredentialsTo(url);
+async function fetchWithFallback(url, includeCreds, site = "exhentai") {
+  const isMangaDex = site === "mangadex";
+  const isExDomain = !isMangaDex && canSendCredentialsTo(url);
   const mode = includeCreds && isExDomain ? "include" : "omit";
 
   let res;
@@ -331,21 +349,28 @@ async function fetchWithFallback(url, includeCreds) {
       try {
         const retryRes = await fetchOnceWithTimeout(url, "omit");
         if (retryRes.ok) return retryRes;
+        res = retryRes;
       } catch {
         // ignore fallback error and rethrow original
       }
     }
-    throw err;
+    if (!res) throw err;
   }
 
   if (res.ok) return res;
 
   let errDetail = "";
-  let isQuotaStatus = res.status === 509;
+  const isRateLimited = res.status === 429;
+  let isQuotaStatus = !isMangaDex && res.status === 509;
   try {
     const errText = (await res.text()).slice(0, 600);
-    if (/requires GP|bandwidth|limit|509|exceeded|insufficient|temporarily unavailable/i.test(errText)) {
+    if (
+      !isMangaDex &&
+      /requires GP|bandwidth|limit|509|exceeded|insufficient|temporarily unavailable/i.test(errText)
+    ) {
       isQuotaStatus = true;
+      errDetail = errText.replace(/<[^>]+>/g, " ").trim().slice(0, 90);
+    } else if (errText) {
       errDetail = errText.replace(/<[^>]+>/g, " ").trim().slice(0, 90);
     }
   } catch {
@@ -355,22 +380,21 @@ async function fetchWithFallback(url, includeCreds) {
   const httpErr = new Error(
     isQuotaStatus
       ? `Лимит сервера/GP для оригинала (HTTP ${res.status}${errDetail ? ": " + errDetail : ""})`
-      : `HTTP ${res.status}`
+      : isRateLimited
+        ? `Ограничение частоты запросов CDN (HTTP 429)`
+        : `HTTP ${res.status}${errDetail ? ": " + errDetail : ""}`
   );
   httpErr.isQuotaOrLimit = isQuotaStatus;
+  httpErr.isRateLimited = isRateLimited;
   throw httpErr;
 }
 
 function uint8ToBase64(bytes) {
-  const chunk = 0x8000;
+  const chunk = 0x4000;
   const parts = [];
   for (let i = 0; i < bytes.length; i += chunk) {
     const slice = bytes.subarray(i, i + chunk);
-    let str = "";
-    for (let j = 0; j < slice.length; j++) {
-      str += String.fromCharCode(slice[j]);
-    }
-    parts.push(str);
+    parts.push(String.fromCharCode.apply(null, slice));
   }
   return btoa(parts.join(""));
 }
@@ -384,6 +408,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === "fetchMangaDexJson") {
+    const rawUrl = String(msg.url || "");
+    if (!/^https:\/\/api\.mangadex\.org\//i.test(rawUrl)) {
+      sendResponse({ ok: false, error: "Разрешены только запросы к https://api.mangadex.org/" });
+      return false;
+    }
+    fetchOnceWithTimeout(rawUrl, "omit", 20000)
+      .then(async (res) => {
+        if (!res.ok) {
+          sendResponse({
+            ok: false,
+            status: res.status,
+            isRateLimited: res.status === 429,
+            error: `MangaDex API HTTP ${res.status}`
+          });
+          return;
+        }
+        const data = await res.json();
+        sendResponse({ ok: true, data });
+      })
+      .catch((err) => {
+        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+      });
+    return true;
+  }
+
   if (msg.action === "fetchImageBytes") {
     if (!isAllowedHttpUrl(msg.url)) {
       sendResponse({
@@ -394,10 +444,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
 
+    const site = msg.site === "mangadex" ? "mangadex" : "exhentai";
     const includeCreds = Boolean(msg.includeCredentials);
-    fetchWithFallback(msg.url, includeCreds)
+    fetchWithFallback(msg.url, includeCreds, site)
       .then(async (res) => {
-        if (/(^|\/)(509s?\.gif)(\?|$)/i.test(res.url || "")) {
+        if (site !== "mangadex" && /(^|\/)(509s?\.gif)(\?|$)/i.test(res.url || "")) {
           sendResponse({
             ok: false,
             isQuotaOrLimit: true,
@@ -415,12 +466,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!isBinaryImage) {
           const previewText = (await res.text()).slice(0, 600);
           const isQuotaOrLimit =
+            site !== "mangadex" &&
             /requires GP|bandwidth|limit|509|exceeded|insufficient|temporarily unavailable/i.test(
               previewText
             );
           const reason = isQuotaOrLimit
             ? `Лимит сервера/GP для оригинала (${previewText.replace(/<[^>]+>/g, " ").trim().slice(0, 90)})`
-            : `Сервер вернул ${contentType.split(";")[0] || "не-изображение"} вместо картинки (сбой ноды H@H)`;
+            : `Сервер вернул ${contentType.split(";")[0] || "не-изображение"} вместо картинки`;
           sendResponse({
             ok: false,
             isQuotaOrLimit,
@@ -444,7 +496,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ok: true,
           base64: uint8ToBase64(bytes),
           size: bytes.length,
-          contentType: contentType || "image/webp",
+          contentType,
           finalUrl: res.url || msg.url
         });
       })
@@ -452,6 +504,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({
           ok: false,
           isQuotaOrLimit: Boolean(err && err.isQuotaOrLimit),
+          isRateLimited: Boolean(err && err.isRateLimited),
           error: err && err.message ? err.message : String(err)
         });
       });
@@ -537,6 +590,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             ...DEFAULT_SETTINGS,
             ...prevSettings,
             baseFolderFullPath: pickedPath,
+            syncedHandlesByOrigin: needsResync ? {} : (prevSettings.syncedHandlesByOrigin || {}),
             needsFolderHandleSync: needsResync
           }
         });
@@ -548,6 +602,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // Скачивание архива через chrome.downloads с точным запоминанием его downloadId
   if (msg.action === "downloadArchiveBlobUrl") {
+    if (typeof msg.blobUrl !== "string" || !/^blob:https?:\/\//i.test(msg.blobUrl)) {
+      sendResponse({ ok: false, downloadStarted: false, error: "Недопустимый URL архива" });
+      return false;
+    }
     (async () => {
       const res = await downloadUrlAndWait(
         msg.blobUrl,

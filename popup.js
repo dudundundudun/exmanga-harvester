@@ -27,10 +27,15 @@ let activeTabId = null;
 let isSupportedGalleryTab = false;
 let initializedForGid = null;
 let lastFolderPermState = "missing";
+let isPolling = false;
 const autoInjectAttemptedTabs = new Set();
 
 function isSupportedGalleryUrl(url) {
-  return /^https?:\/\/([^/]*\.)?(exhentai|e-hentai)\.org\/(g|s)\//i.test(String(url || ""));
+  const u = String(url || "");
+  return (
+    /^https?:\/\/([^/]*\.)?(exhentai|e-hentai)\.org\/(g|s)\//i.test(u) ||
+    /^https?:\/\/(www\.)?mangadex\.org\/(chapter|title)\/[0-9a-f-]{36}/i.test(u)
+  );
 }
 
 async function loadSettings() {
@@ -70,6 +75,7 @@ async function saveSettings() {
     saveMode: els.saveMode.value,
     folderTemplate: els.folderTemplate.value,
     baseFolderFullPath: nextPath,
+    syncedHandlesByOrigin: changedFolder ? {} : (existing.syncedHandlesByOrigin || {}),
     needsFolderHandleSync: changedFolder ? true : Boolean(existing.needsFolderHandleSync),
     quality: els.quality.value,
     fileTemplate: els.fileTemplate.value,
@@ -159,91 +165,125 @@ function updatePermissionBanner() {
 }
 
 async function pollTabStatus() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) {
-    activeTabId = null;
-    isSupportedGalleryTab = false;
-    return;
-  }
-  activeTabId = tab.id;
-
-  chrome.tabs.sendMessage(activeTabId, { action: "getPageStatus" }, (resp) => {
-    if (chrome.runtime.lastError || !resp || !resp.supported) {
+  if (isPolling) return;
+  isPolling = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.id) {
+      activeTabId = null;
       isSupportedGalleryTab = false;
-      els.btnStart.disabled = true;
-      els.btnPause.disabled = true;
-      els.btnCancel.disabled = true;
-
-      if (isSupportedGalleryUrl(tab.url) && !autoInjectAttemptedTabs.has(activeTabId)) {
-        autoInjectAttemptedTabs.add(activeTabId);
-        els.statusText.textContent = "Подключаю панель на странице...";
-        chrome.runtime.sendMessage(
-          { action: "ensureTabInjected", tabId: activeTabId },
-          (injResp) => {
-            if (chrome.runtime.lastError || !injResp || !injResp.ok) {
-              els.statusText.textContent =
-                "Не удалось встроить панель. Обновите страницу (F5) или проверьте права сайта в chrome://extensions.";
-              return;
-            }
-            setTimeout(pollTabStatus, 250);
-          }
-        );
-      } else if (isSupportedGalleryUrl(tab.url)) {
-        els.statusText.textContent =
-          "Панель не отвечает — обновите страницу (F5) или проверьте доступ к сайту в chrome://extensions.";
-      }
       return;
     }
+    activeTabId = tab.id;
 
-    isSupportedGalleryTab = true;
+    await new Promise((resolve) => {
+      chrome.tabs.sendMessage(activeTabId, { action: "getPageStatus" }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.supported) {
+          isSupportedGalleryTab = false;
+          els.btnStart.disabled = true;
+          els.btnPause.disabled = true;
+          els.btnCancel.disabled = true;
 
-    const meta = resp.meta;
-    lastFolderPermState = resp.folderPermission || "missing";
-    updatePermissionBanner();
+          if (isSupportedGalleryUrl(tab.url) && !autoInjectAttemptedTabs.has(activeTabId)) {
+            autoInjectAttemptedTabs.add(activeTabId);
+            els.statusText.textContent = "Подключаю панель на странице...";
+            chrome.runtime.sendMessage(
+              { action: "ensureTabInjected", tabId: activeTabId },
+              (injResp) => {
+                if (chrome.runtime.lastError || !injResp || !injResp.ok) {
+                  els.statusText.textContent =
+                    "Не удалось встроить панель. Обновите страницу (F5) или проверьте права сайта в chrome://extensions.";
+                  resolve();
+                  return;
+                }
+                setTimeout(pollTabStatus, 250);
+                resolve();
+              }
+            );
+            return;
+          } else if (isSupportedGalleryUrl(tab.url)) {
+            els.statusText.textContent =
+              "Панель не отвечает — обновите страницу (F5) или проверьте доступ к сайту в chrome://extensions.";
+          }
+          resolve();
+          return;
+        }
 
-    els.title.textContent = meta.title;
-    const folderInfo = resp.folderName ? ` • 📁 ${resp.folderName}` : "";
-    const existingInfo =
-      resp.existingStatus === "complete_folder" ||
-      resp.existingStatus === "complete_archive" ||
-      resp.existingStatus === "complete_cached"
-        ? " • ✅ Уже в папке"
-        : resp.existingStatus === "partial_folder"
-          ? ` • ⚠️ В папке ${resp.existingCount}/${meta.totalPages}`
-          : "";
-    els.sub.textContent = `GID: ${meta.gid} • ${meta.totalPages} стр.${folderInfo}${existingInfo}`;
+        isSupportedGalleryTab = true;
 
-    if (initializedForGid !== meta.gid) {
-      els.startPage.max = meta.totalPages;
-      els.endPage.max = meta.totalPages;
-      els.startPage.value = meta.startPage || 1;
-      els.endPage.value = meta.totalPages;
-      initializedForGid = meta.gid;
-    }
+        const meta = resp.meta || {};
+        const isMd = meta.source === "mangadex";
+        const isBatchTitle = Boolean(resp.isBatchTitle);
+        lastFolderPermState = resp.folderPermission || "missing";
+        updatePermissionBanner();
 
-    const pct = resp.total > 0 ? Math.round((resp.current / resp.total) * 100) : 0;
-    els.progressFill.style.width = `${pct}%`;
-    els.statusText.textContent = resp.statusText || "Готов к работе";
-    els.counterText.textContent = resp.total > 0 ? `${resp.current}/${resp.total}` : "";
+        els.title.textContent = meta.rawTitle || meta.title || "Manga";
+        const folderInfo = resp.folderName ? ` • 📁 ${resp.folderName}` : "";
+        const existingInfo =
+          resp.existingStatus === "complete_folder" ||
+          resp.existingStatus === "complete_archive" ||
+          resp.existingStatus === "complete_cached"
+            ? " • ✅ Уже в папке"
+            : resp.existingStatus === "partial_folder"
+              ? ` • ⚠️ В папке ${resp.existingCount}/${meta.totalPages}`
+              : "";
 
-    els.btnStart.disabled = resp.running;
-    if (!resp.running) {
-      if (
-        resp.existingStatus === "complete_folder" ||
-        resp.existingStatus === "complete_archive" ||
-        resp.existingStatus === "complete_cached"
-      ) {
-        els.btnStart.textContent = "✅ Уже скачано";
-      } else if (resp.existingStatus === "partial_folder") {
-        els.btnStart.textContent = "▶ Докачать";
-      } else {
-        els.btnStart.textContent = "Скачать";
-      }
-    }
-    els.btnPause.disabled = !resp.running;
-    els.btnPause.textContent = resp.paused ? "Продолжить" : "Пауза";
-    els.btnCancel.disabled = !resp.running;
-  });
+        if (isBatchTitle) {
+          els.sub.textContent = `MangaDex • Выбрано глав: ${resp.selectedChaptersCount} из ${resp.totalChaptersCount}${folderInfo}`;
+          els.startPage.disabled = true;
+          els.endPage.disabled = true;
+        } else if (isMd) {
+          els.sub.textContent = `MangaDex • ${meta.chapterFolderName || "Глава"} • ${meta.totalPages} стр.${folderInfo}${existingInfo}`;
+          els.startPage.disabled = false;
+          els.endPage.disabled = false;
+        } else {
+          els.sub.textContent = `GID: ${meta.gid} • ${meta.totalPages} стр.${folderInfo}${existingInfo}`;
+          els.startPage.disabled = false;
+          els.endPage.disabled = false;
+        }
+
+        if (!isBatchTitle && initializedForGid !== meta.gid) {
+          els.startPage.max = meta.totalPages || 1;
+          els.endPage.max = meta.totalPages || 1;
+          els.startPage.value = meta.startPage || 1;
+          els.endPage.value = meta.totalPages || 1;
+          initializedForGid = meta.gid;
+        }
+
+        const pct = resp.total > 0 ? Math.round((resp.current / resp.total) * 100) : 0;
+        els.progressFill.style.width = `${pct}%`;
+        els.statusText.textContent = resp.statusText || "Готов к работе";
+        els.counterText.textContent = resp.total > 0 ? `${resp.current}/${resp.total}` : "";
+
+        els.btnStart.disabled =
+          resp.running || (isBatchTitle && Number(resp.selectedChaptersCount || 0) === 0);
+        if (!resp.running) {
+          if (isBatchTitle) {
+            els.btnStart.textContent =
+              resp.selectedChaptersCount > 0
+                ? `Скачать главы (${resp.selectedChaptersCount})`
+                : "Скачать";
+          } else if (
+            resp.existingStatus === "complete_folder" ||
+            resp.existingStatus === "complete_archive" ||
+            resp.existingStatus === "complete_cached"
+          ) {
+            els.btnStart.textContent = "✅ Уже скачано";
+          } else if (resp.existingStatus === "partial_folder") {
+            els.btnStart.textContent = "▶ Докачать";
+          } else {
+            els.btnStart.textContent = "Скачать";
+          }
+        }
+        els.btnPause.disabled = !resp.running;
+        els.btnPause.textContent = resp.paused ? "Продолжить" : "Пауза";
+        els.btnCancel.disabled = !resp.running;
+        resolve();
+      });
+    });
+  } finally {
+    isPolling = false;
+  }
 }
 
 els.btnStart.addEventListener("click", async (e) => {
@@ -252,31 +292,44 @@ els.btnStart.addEventListener("click", async (e) => {
 
   if (settings.saveMode === "folder" && lastFolderPermState !== "granted") {
     chrome.tabs.sendMessage(activeTabId, { action: "focusPickDirFromPopup" }, () => {
+      void chrome.runtime.lastError;
       window.close();
     });
     return;
   }
 
-  chrome.tabs.sendMessage(activeTabId, {
-    action: "startFromPopup",
-    forceRedownload: Boolean(e.shiftKey),
-    options: {
-      ...settings,
-      startPage: Number(els.startPage.value || 1),
-      endPage: Number(els.endPage.value || 1)
+  chrome.tabs.sendMessage(
+    activeTabId,
+    {
+      action: "startFromPopup",
+      forceRedownload: Boolean(e.shiftKey),
+      options: {
+        ...settings,
+        startPage: Number(els.startPage.value || 1),
+        endPage: Number(els.endPage.value || 1)
+      }
+    },
+    () => {
+      void chrome.runtime.lastError;
     }
-  });
+  );
   setTimeout(pollTabStatus, 150);
 });
 
 els.btnPause.addEventListener("click", () => {
   if (!activeTabId) return;
-  chrome.tabs.sendMessage(activeTabId, { action: "togglePauseFromPopup" }, () => pollTabStatus());
+  chrome.tabs.sendMessage(activeTabId, { action: "togglePauseFromPopup" }, () => {
+    void chrome.runtime.lastError;
+    pollTabStatus();
+  });
 });
 
 els.btnCancel.addEventListener("click", () => {
   if (!activeTabId) return;
-  chrome.tabs.sendMessage(activeTabId, { action: "cancelFromPopup" }, () => pollTabStatus());
+  chrome.tabs.sendMessage(activeTabId, { action: "cancelFromPopup" }, () => {
+    void chrome.runtime.lastError;
+    pollTabStatus();
+  });
 });
 
 els.btnOpenFolder.addEventListener("click", async () => {
