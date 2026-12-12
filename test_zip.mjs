@@ -179,4 +179,56 @@ assert.equal(bgSandbox.isAllowedHttpUrl("http://172.16.0.1/test.png"), false);
 assert.equal(bgSandbox.isAllowedHttpUrl("http://[::1]/test.png"), false);
 assert.equal(bgSandbox.isAllowedHttpUrl("file:///C:/Windows/System32"), false);
 
-console.log("ALL TESTS PASSED (CRC32, PKZIP UTF-8, ComicInfo XML, Path Sanitization, MangaDex, SSRF Guard)");
+// 7. Проверка доверенных доменов для cookies (MD-Edge-ID на *.mangadex.org, но НЕ на *.mangadex.network)
+assert.equal(bgSandbox.canSendCredentialsTo("https://api.mangadex.org/chapter/123"), true);
+assert.equal(bgSandbox.canSendCredentialsTo("https://uploads.mangadex.org/data/abc/1.png"), true);
+assert.equal(bgSandbox.canSendCredentialsTo("https://cmdxd98sb0x3yprd.mangadex.network/data/abc/1.png"), false);
+
+// 8. Проверка детектора анти-хотлинк заглушки MangaDex@Home (59480 байт / etag 5ed7c990-e858)
+assert.equal(
+  MD.isMangaDexHotlinkPlaceholder({
+    contentType: "image/jpeg",
+    byteLength: 59480,
+    etag: '"5ed7c990-e858"',
+    url: "https://cmdxd98sb0x3yprd.mangadex.network/data/hash/1.jpg"
+  }),
+  true
+);
+assert.equal(
+  MD.isMangaDexHotlinkPlaceholder({
+    contentType: "image/jpeg",
+    byteLength: 59480,
+    etag: "",
+    url: "https://cmdxd98sb0x3yprd.mangadex.network/data/hash/x1-abc.png"
+  }),
+  true
+);
+assert.equal(
+  MD.isMangaDexHotlinkPlaceholder({
+    contentType: "image/png",
+    byteLength: 2062468,
+    etag: '"6074605d-1f7884"',
+    url: "https://cmdxd98sb0x3yprd.mangadex.network/data/hash/x1-abc.png"
+  }),
+  false
+);
+
+// 9. Проверка передачи { noStore: true } в fetchAtHomeServer и credentials: "include"
+let capturedAtHomeOpts = null;
+const fakeAtHome = await MD.fetchAtHomeServer(
+  "8b20bb71-e67a-4f01-9cd4-2dba792acc7d",
+  true,
+  async (url, opts) => {
+    capturedAtHomeOpts = { url, opts };
+    return {
+      result: "ok",
+      baseUrl: "https://cmdxd98sb0x3yprd.mangadex.network",
+      chapter: { hash: "h1", data: ["1.png"], dataSaver: ["1.jpg"] }
+    };
+  }
+);
+assert.equal(fakeAtHome.chapter.hash, "h1");
+assert.equal(capturedAtHomeOpts.opts.noStore, true);
+assert.ok(capturedAtHomeOpts.url.endsWith("?forcePort443=true"));
+
+console.log("ALL TESTS PASSED (CRC32, PKZIP UTF-8, ComicInfo XML, Path Sanitization, MangaDex, Hotlink & Cookie Guards, SSRF Guard)");

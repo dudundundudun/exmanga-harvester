@@ -33,7 +33,7 @@ const TARGET_URL_PATTERNS = [
 
 const SUPPORTED_INJECT_URL_RE =
   /^https?:\/\/([^/]*\.)?(exhentai|e-hentai|mangadex)\.org(\/|$)/i;
-const TRUSTED_CREDENTIAL_HOST_RE = /(^|\.)(exhentai|e-hentai)\.org$/i;
+const TRUSTED_CREDENTIAL_HOST_RE = /(^|\.)(exhentai|e-hentai|mangadex)\.org$/i;
 const IMAGE_FETCH_TIMEOUT_MS = 25000;
 
 function isAllowedHttpUrl(rawUrl) {
@@ -338,8 +338,8 @@ async function fetchOnceWithTimeout(url, credentialsMode, timeoutMs = IMAGE_FETC
 
 async function fetchWithFallback(url, includeCreds, site = "exhentai") {
   const isMangaDex = site === "mangadex";
-  const isExDomain = !isMangaDex && canSendCredentialsTo(url);
-  const mode = includeCreds && isExDomain ? "include" : "omit";
+  const canCreds = canSendCredentialsTo(url);
+  const mode = includeCreds && canCreds ? "include" : "omit";
 
   let res;
   try {
@@ -414,23 +414,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Разрешены только запросы к https://api.mangadex.org/" });
       return false;
     }
-    fetchOnceWithTimeout(rawUrl, "omit", 20000)
-      .then(async (res) => {
-        if (!res.ok) {
-          sendResponse({
-            ok: false,
-            status: res.status,
-            isRateLimited: res.status === 429,
-            error: `MangaDex API HTTP ${res.status}`
-          });
-          return;
+    (async () => {
+      let res = null;
+      try {
+        // Сначала пробуем с cookies (.mangadex.org MD-Edge-ID), иначе Edge на VPN может вернуть HTTP 403
+        res = await fetchOnceWithTimeout(rawUrl, "include", 20000);
+        if (res.status === 403) {
+          const omitRes = await fetchOnceWithTimeout(rawUrl, "omit", 20000).catch(() => null);
+          if (omitRes && omitRes.ok) {
+            res = omitRes;
+          }
         }
-        const data = await res.json();
-        sendResponse({ ok: true, data });
-      })
-      .catch((err) => {
-        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
-      });
+      } catch (err) {
+        try {
+          res = await fetchOnceWithTimeout(rawUrl, "omit", 20000);
+        } catch {
+          throw err;
+        }
+      }
+      if (!res.ok) {
+        sendResponse({
+          ok: false,
+          status: res.status,
+          isRateLimited: res.status === 429,
+          error: `MangaDex API HTTP ${res.status}`
+        });
+        return;
+      }
+      const data = await res.json();
+      sendResponse({ ok: true, data });
+    })().catch((err) => {
+      sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+    });
     return true;
   }
 
@@ -488,6 +503,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             ok: false,
             isQuotaOrLimit: false,
             error: "Пустой или повреждённый ответ узла CDN (< 128 байт)"
+          });
+          return;
+        }
+
+        const etag = (res.headers.get("etag") || "").toLowerCase();
+        if (
+          site === "mangadex" &&
+          (etag.includes("5ed7c990-e858") ||
+            (bytes.length === 59480 &&
+              contentType.includes("image/jpeg") &&
+              /\.(png|webp|gif|avif)(\?|$)/i.test(msg.url || "")))
+        ) {
+          sendResponse({
+            ok: false,
+            isQuotaOrLimit: false,
+            error: "Узел CDN MangaDex вернул заглушку анти-хотлинка вместо страницы"
           });
           return;
         }

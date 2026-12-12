@@ -26,6 +26,7 @@ const els = {
 let activeTabId = null;
 let isSupportedGalleryTab = false;
 let initializedForGid = null;
+let initializedTotalPages = 0;
 let lastFolderPermState = "missing";
 let isPolling = false;
 const autoInjectAttemptedTabs = new Set();
@@ -242,12 +243,16 @@ async function pollTabStatus() {
           els.endPage.disabled = false;
         }
 
-        if (!isBatchTitle && initializedForGid !== meta.gid) {
+        if (
+          !isBatchTitle &&
+          (initializedForGid !== meta.gid || initializedTotalPages !== Number(meta.totalPages || 0))
+        ) {
           els.startPage.max = meta.totalPages || 1;
           els.endPage.max = meta.totalPages || 1;
-          els.startPage.value = meta.startPage || 1;
+          els.startPage.value = isMd ? 1 : (meta.startPage || 1);
           els.endPage.value = meta.totalPages || 1;
           initializedForGid = meta.gid;
+          initializedTotalPages = Number(meta.totalPages || 0);
         }
 
         const pct = resp.total > 0 ? Math.round((resp.current / resp.total) * 100) : 0;

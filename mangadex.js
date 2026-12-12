@@ -260,35 +260,82 @@
     return raw;
   }
 
+  function isMangaDexHotlinkPlaceholder({
+    contentType = "",
+    byteLength = 0,
+    etag = "",
+    url = ""
+  } = {}) {
+    const cleanEtag = String(etag || "").toLowerCase();
+    if (cleanEtag.includes("5ed7c990-e858")) {
+      return true;
+    }
+    const cleanMime = String(contentType || "").toLowerCase();
+    const cleanUrl = String(url || "").split("?")[0].toLowerCase();
+    if (
+      byteLength === 59480 &&
+      cleanMime.includes("image/jpeg") &&
+      /\.(png|webp|gif|avif)$/.test(cleanUrl)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function computeRateLimitWaitMs(res, attempt = 0) {
+    const retryAfterHeader = Number(res?.headers?.get?.("Retry-After") || 0);
+    if (retryAfterHeader > 0) {
+      return Math.min(Math.max(retryAfterHeader * 1000, 1000), 12000);
+    }
+    const rlEpochSec = Number(res?.headers?.get?.("x-ratelimit-retry-after") || 0);
+    if (rlEpochSec > 1000000000) {
+      const diffMs = rlEpochSec * 1000 - Date.now() + 250;
+      if (diffMs > 0) {
+        return Math.min(Math.max(diffMs, 1000), 12000);
+      }
+    }
+    return 1200 + attempt * 900;
+  }
+
   function sleepMs(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  async function defaultFetchJson(url) {
+  async function defaultFetchJson(url, options = {}) {
+    const cacheMode = options && options.noStore ? "no-store" : "default";
     let lastErr = null;
     for (let attempt = 0; attempt <= MD_MAX_API_RETRIES; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), MD_FETCH_TIMEOUT_MS);
       try {
-        // Не передаём credentials: "include" на api.mangadex.org (CORS запрещает cookies с wildcard origin)
-        const res = await fetch(url, {
-          method: "GET",
-          credentials: "omit",
-          cache: "no-store",
-          signal: controller.signal
-        });
+        // Передаём credentials: "include", чтобы браузер отправлял cookie MD-Edge-ID (.mangadex.org).
+        // api.mangadex.org возвращает Access-Control-Allow-Origin: https://mangadex.org + Allow-Credentials: true.
+        let res;
+        try {
+          res = await fetch(url, {
+            method: "GET",
+            credentials: "include",
+            cache: attempt > 0 ? "no-store" : cacheMode,
+            signal: controller.signal
+          });
+        } catch (credErr) {
+          if (credErr && credErr.name === "AbortError") throw credErr;
+          res = await fetch(url, {
+            method: "GET",
+            credentials: "omit",
+            cache: attempt > 0 ? "no-store" : cacheMode,
+            signal: controller.signal
+          });
+        }
         clearTimeout(timer);
 
         if (!res.ok) {
           const retryable = res.status === 429 || res.status >= 500;
           if (retryable && attempt < MD_MAX_API_RETRIES) {
-            const retryAfterSec = Number(res.headers?.get?.("Retry-After") || 0);
-            const waitMs =
-              retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 10000) : 1100 + attempt * 800;
-            await sleepMs(waitMs);
+            await sleepMs(computeRateLimitWaitMs(res, attempt));
             continue;
           }
-          throw new Error(`MangaDex API вернул HTTP ${res.status}`);
+          throw new Error(`MangaDex API HTTP ${res.status}`);
         }
 
         return await res.json();
@@ -379,7 +426,7 @@
         const mJson = await fetchJson(
           `${MD_API_BASE}/manga/${encodeURIComponent(
             chDesc.mangaId
-          )}?includes[]=author&includes[]=artist`
+          )}?includes[]=artist&includes[]=author&includes[]=cover_art&includes[]=user`
         );
         if (mJson && mJson.result === "ok" && mJson.data) {
           mangaEntity = mJson.data;
@@ -432,7 +479,10 @@
   async function fetchAtHomeServer(chapterId, forcePort443 = false, fetchJson = defaultFetchJson) {
     const cleanId = String(chapterId || "").toLowerCase();
     const qs = forcePort443 ? "?forcePort443=true" : "";
-    const json = await fetchJson(`${MD_API_BASE}/at-home/server/${encodeURIComponent(cleanId)}${qs}`);
+    const json = await fetchJson(
+      `${MD_API_BASE}/at-home/server/${encodeURIComponent(cleanId)}${qs}`,
+      { noStore: true }
+    );
     if (!json || json.result !== "ok" || !json.baseUrl || !json.chapter?.hash) {
       throw new Error("Сервер MangaDex@Home не вернул ссылки на страницы главы");
     }
@@ -547,6 +597,8 @@
     compareChaptersNatural,
     buildAtHomePageUrls,
     shortenMangaDexStem,
+    isMangaDexHotlinkPlaceholder,
+    computeRateLimitWaitMs,
     normalizeChapterDescriptor,
     fetchChapterMeta,
     fetchAtHomeServer,

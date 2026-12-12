@@ -2096,38 +2096,218 @@
     lastClickedIndex: -1
   };
 
+  let lastMdAtHomeCallTs = 0;
+
+  async function fetchAtHomeThrottled(chapterId, forcePort443 = false) {
+    const minIntervalMs = 1550;
+    const elapsed = lastMdAtHomeCallTs > 0 ? performance.now() - lastMdAtHomeCallTs : minIntervalMs;
+    if (elapsed < minIntervalMs) {
+      await sleep(minIntervalMs - elapsed);
+    }
+    lastMdAtHomeCallTs = performance.now();
+    return MD.fetchAtHomeServer(chapterId, forcePort443, mdFetchJsonViaContentOrBg);
+  }
+
   function getSelectedMdChapters() {
     if (!mdTitleState.active) return [];
     return mdTitleState.chapters.filter(
-      (ch) => !ch.isExternal && ch.pages > 0 && mdTitleState.selectedIds.has(ch.chapterId)
+      (ch) => !ch.isExternal && !ch.isUnavailable && mdTitleState.selectedIds.has(ch.chapterId)
     );
   }
 
-  async function mdFetchJsonViaContentOrBg(url) {
+  async function mdFetchJsonViaContentOrBg(url, options = {}) {
+    const noStore = Boolean(options && options.noStore);
     let contentErr = null;
-    try {
-      const res = await fetchWithTimeout(
-        url,
-        { method: "GET", credentials: "omit", cache: "no-store" },
-        NETWORK_TIMEOUT_MS
-      );
-      if (res.ok) {
-        return await res.json();
+    let lastHttpStatus = 0;
+
+    for (let attempt = 0; attempt <= API_MAX_RETRIES; attempt++) {
+      if (state.cancelled || instanceAborted) {
+        throw new Error("Загрузка отменена пользователем");
       }
-      if (res.status === 429 || res.status >= 500) {
-        await sleep(1200);
-      } else {
+      const cacheMode = noStore || attempt > 0 ? "no-store" : "default";
+      try {
+        // Сначала запрашиваем напрямую со страницы mangadex.org с credentials: "include",
+        // чтобы браузер автоматически передал Origin: https://mangadex.org и cookie MD-Edge-ID (.mangadex.org).
+        let res;
+        try {
+          res = await fetchWithTimeout(
+            url,
+            { method: "GET", credentials: "include", cache: cacheMode },
+            NETWORK_TIMEOUT_MS
+          );
+        } catch (credErr) {
+          if (credErr && credErr.message && credErr.message.startsWith("Таймаут")) {
+            throw credErr;
+          }
+          res = await fetchWithTimeout(
+            url,
+            { method: "GET", credentials: "omit", cache: cacheMode },
+            NETWORK_TIMEOUT_MS
+          );
+        }
+
+        if (res.ok) {
+          return await res.json();
+        }
+
+        lastHttpStatus = res.status;
+        const retryable = res.status === 429 || res.status >= 500;
+        if (retryable && attempt < API_MAX_RETRIES) {
+          const waitMs =
+            MD && typeof MD.computeRateLimitWaitMs === "function"
+              ? MD.computeRateLimitWaitMs(res, attempt)
+              : 1300 + attempt * 900;
+          await sleep(waitMs);
+          continue;
+        }
+        if (res.status === 403 && attempt === 0 && !noStore) {
+          // Если из кеша пришёл старый ответ — повторяем без кеша перед фоллбэком в background
+          await sleep(350);
+          continue;
+        }
+
         contentErr = new Error(`MangaDex API HTTP ${res.status}`);
+        break;
+      } catch (err) {
+        contentErr = err;
+        if (attempt < 1) {
+          await sleep(700);
+          continue;
+        }
+        break;
       }
-    } catch (err) {
-      contentErr = err;
     }
 
     const bgResp = await safeRuntimeMessage({ action: "fetchMangaDexJson", url });
     if (bgResp && bgResp.ok && bgResp.data) {
       return bgResp.data;
     }
+
+    const finalStatus = bgResp?.status || lastHttpStatus;
+    if (finalStatus === 403) {
+      throw new Error(
+        "MangaDex API HTTP 403 (обновите страницу F5 или проверьте, не блокирует ли VPN доступ к api.mangadex.org)"
+      );
+    }
     throw new Error(bgResp?.error || contentErr?.message || "Ошибка запроса к MangaDex API");
+  }
+
+  function isMdFirstPartyHost(rawUrl) {
+    try {
+      const host = new URL(String(rawUrl || "")).hostname.toLowerCase();
+      return /(^|\.)mangadex\.org$/i.test(host);
+    } catch {
+      return false;
+    }
+  }
+
+  async function fetchMangaDexImageDirect(url, attempt = 0) {
+    const isMdOrg = isMdFirstPartyHost(url);
+    const primaryCreds = isMdOrg ? "include" : "omit";
+    const secondaryCreds = isMdOrg ? "omit" : "include";
+    const cacheMode = attempt === 0 ? "default" : "reload";
+
+    let res = null;
+    try {
+      res = await fetchWithTimeout(
+        url,
+        { method: "GET", credentials: primaryCreds, cache: cacheMode },
+        IMAGE_FETCH_TIMEOUT_MS_CONTENT
+      );
+      if (res.status === 403) {
+        const altRes = await fetchWithTimeout(
+          url,
+          { method: "GET", credentials: secondaryCreds, cache: "no-store" },
+          IMAGE_FETCH_TIMEOUT_MS_CONTENT
+        ).catch(() => null);
+        if (altRes && altRes.ok) {
+          res = altRes;
+        }
+      }
+    } catch (firstErr) {
+      if (firstErr && firstErr.message && firstErr.message.startsWith("Таймаут")) {
+        throw firstErr;
+      }
+      res = await fetchWithTimeout(
+        url,
+        { method: "GET", credentials: secondaryCreds, cache: cacheMode },
+        IMAGE_FETCH_TIMEOUT_MS_CONTENT
+      );
+    }
+
+    if (!res.ok) {
+      const err = new Error(
+        res.status === 429 ? "Ограничение частоты CDN (HTTP 429)" : `CDN HTTP ${res.status}`
+      );
+      err.isRateLimited = res.status === 429;
+      throw err;
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const isBinaryImage =
+      !contentType ||
+      contentType.startsWith("image/") ||
+      contentType.includes("application/octet-stream");
+    if (!isBinaryImage) {
+      throw new Error(`CDN вернул ${contentType.split(";")[0] || "не-изображение"} вместо страницы`);
+    }
+
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length < 128) {
+      throw new Error("Пустой или повреждённый ответ CDN (< 128 байт)");
+    }
+
+    const etag = res.headers.get("etag") || "";
+    if (
+      MD &&
+      typeof MD.isMangaDexHotlinkPlaceholder === "function" &&
+      MD.isMangaDexHotlinkPlaceholder({
+        contentType,
+        byteLength: bytes.length,
+        etag,
+        url
+      })
+    ) {
+      throw new Error("CDN вернул заглушку анти-хотлинка вместо страницы");
+    }
+
+    return {
+      bytes,
+      contentType,
+      finalUrl: res.url || url
+    };
+  }
+
+  const IMAGE_FETCH_TIMEOUT_MS_CONTENT = 25000;
+
+  async function tryReadLoadedBlobFromReaderDom(chapterId, targetUrl) {
+    if (!chapterId || !window.location.pathname.toLowerCase().includes(chapterId.toLowerCase())) {
+      return null;
+    }
+    try {
+      const cleanPath = String(targetUrl || "").split("?")[0];
+      const fileName = decodeURIComponent(cleanPath.substring(cleanPath.lastIndexOf("/") + 1));
+      const stem = fileName.includes(".") ? fileName.slice(0, fileName.lastIndexOf(".")) : fileName;
+      if (!stem) return null;
+
+      const imgs = Array.from(
+        document.querySelectorAll("div.md--reader-wrap img[src^='blob:'], div.md--page img[src^='blob:']")
+      );
+      const matchedImg = imgs.find((img) => {
+        const alt = String(img.getAttribute("alt") || "").trim();
+        return alt.length >= 6 && (stem.startsWith(alt) || alt.startsWith(stem));
+      });
+      if (!matchedImg || !matchedImg.src) return null;
+
+      const blobRes = await fetch(matchedImg.src);
+      if (!blobRes.ok) return null;
+      const contentType = (blobRes.headers.get("content-type") || "").toLowerCase();
+      const bytes = new Uint8Array(await blobRes.arrayBuffer());
+      if (bytes.length < 128) return null;
+      return { bytes, contentType, finalUrl: targetUrl };
+    } catch {
+      return null;
+    }
   }
 
   async function fetchMangaDexPageWithRetry({
@@ -2154,31 +2334,52 @@
         throw new Error(`Не найден URL страницы ${pageNumber} главы MangaDex`);
       }
 
-      const resp = await safeRuntimeMessage({
-        action: "fetchImageBytes",
-        url: targetUrl,
-        includeCredentials: false,
-        site: "mangadex"
-      });
-
-      if (resp && resp.ok && resp.base64) {
-        return { resp, usedUrl: resp.finalUrl || targetUrl };
+      // 1. Скачиваем напрямую из content script на mangadex.org (с корректным Origin и Referer: https://mangadex.org/),
+      //    иначе узлы *.mangadex.network отдают 59 КБ анти-хотлинк заглушку на запросы с chrome-extension://
+      let directErr = null;
+      try {
+        const direct = await fetchMangaDexImageDirect(targetUrl, attempt);
+        return {
+          bytes: direct.bytes,
+          contentType: direct.contentType,
+          usedUrl: direct.finalUrl || targetUrl
+        };
+      } catch (err) {
+        directErr = err;
       }
 
+      // 2. Запасной путь через background (например, если конкретный узел не прислал CORS-заголовки)
+      let bgResp = null;
+      if (!directErr?.isRateLimited) {
+        bgResp = await safeRuntimeMessage({
+          action: "fetchImageBytes",
+          url: targetUrl,
+          includeCredentials: isMdFirstPartyHost(targetUrl),
+          site: "mangadex"
+        }).catch(() => null);
+
+        if (bgResp && bgResp.ok && bgResp.base64) {
+          return {
+            bytes: base64ToUint8Array(bgResp.base64),
+            contentType: bgResp.contentType || "",
+            usedUrl: bgResp.finalUrl || targetUrl
+          };
+        }
+      }
+
+      const errReason = directErr?.message || bgResp?.error || "ошибка CDN";
+      const isRateLimited = Boolean(directErr?.isRateLimited || bgResp?.isRateLimited);
+
       if (attempt < maxRetries) {
-        const waitMs = resp?.isRateLimited
-          ? 2000 + Math.floor(Math.random() * 400)
-          : 800 + Math.floor(Math.random() * 350);
+        const waitMs = isRateLimited
+          ? 2200 + Math.floor(Math.random() * 500)
+          : 850 + Math.floor(Math.random() * 350);
         updateStatus(
-          `Сбой CDN MangaDex на стр. ${pageNumber} (${resp?.error || "ошибка"}). Обновление узла (${attempt + 1}/${maxRetries})...`
+          `Сбой CDN MangaDex на стр. ${pageNumber} (${errReason}). Обновление узла (${attempt + 1}/${maxRetries})...`
         );
         await sleep(waitMs);
         try {
-          atHomeRef.current = await MD.fetchAtHomeServer(
-            chapterId,
-            attempt >= 1,
-            mdFetchJsonViaContentOrBg
-          );
+          atHomeRef.current = await fetchAtHomeThrottled(chapterId, attempt >= 1);
         } catch {
           // Если обновление сервера не удалось — попробуем с текущим на следующей итерации
         }
@@ -2192,14 +2393,24 @@
         settings.fallbackOriginal !== false
       ) {
         updateStatus(
-          `Основная версия стр. ${pageNumber} недоступна (${resp?.error || "ошибка"}). Переход на запасное качество...`
+          `Основная версия стр. ${pageNumber} недоступна (${errReason}). Переход на запасное качество...`
         );
         useFallbackQuality = true;
         attempt = maxRetries - 1;
         continue;
       }
 
-      throw new Error(`Сбой скачивания стр. ${pageNumber}: ${resp?.error || "нет ответа"}`);
+      // 3. Аварийный фоллбэк: если глава уже отрендерена в ридере (blob: URL в DOM) — берём из памяти вкладки
+      const domBlob = await tryReadLoadedBlobFromReaderDom(chapterId, targetUrl);
+      if (domBlob) {
+        return {
+          bytes: domBlob.bytes,
+          contentType: domBlob.contentType,
+          usedUrl: domBlob.finalUrl
+        };
+      }
+
+      throw new Error(`Сбой скачивания стр. ${pageNumber}: ${errReason}`);
     }
   }
 
@@ -2274,13 +2485,87 @@
       );
     }
 
+    let targetChapterDirHandle = null;
+    let existingPagesMap = new Map();
+
+    // Предварительная проверка Smart Resume ДО вызова /at-home/server (экономит лимит 40 запросов/мин при докачке пачки глав)
+    const knownPages = Number(meta.totalPages || meta.pages || 0);
+    if (!forceRedownload && settings.smartResume !== false && rootHandle && knownPages > 0) {
+      const preStart = Math.max(1, Math.min(knownPages, Number(startPage || 1)));
+      const preEnd = Math.max(preStart, Math.min(knownPages, Number(endPage || knownPages)));
+      const preCount = preEnd - preStart + 1;
+
+      if (settings.saveMode === "folder") {
+        const existingSub = await findExistingMangaSubfolderHandle(
+          rootHandle,
+          nestedRelPath,
+          meta.gid,
+          meta.title,
+          false
+        );
+        if (existingSub && existingSub.handle) {
+          targetChapterDirHandle = existingSub.handle;
+          existingPagesMap = await scanExistingPagePrefixes(existingSub.handle);
+          const haveInRange = countPagesInRange(existingPagesMap, preStart, preEnd);
+          if (haveInRange >= preCount) {
+            await writeComicInfoDirectly(
+              existingSub.handle,
+              meta,
+              settings.includeComicInfo !== false
+            );
+            await saveDownloadedGalleryRecord(meta.gid, {
+              title: meta.rawTitle || meta.title,
+              folderName: nestedRelPath,
+              pagesCount: haveInRange,
+              totalPages: knownPages,
+              savedViaDownloadsApi: false,
+              explorerDownloadId: null,
+              complete: true
+            });
+            return {
+              skippedAll: true,
+              skippedCount: haveInRange,
+              downloadedCount: 0,
+              nestedRelPath,
+              mangaFolder,
+              targetDirHandle: existingSub.handle
+            };
+          }
+        }
+      } else {
+        const existingArch = await findExistingArchiveInRoot(
+          rootHandle,
+          chapterFolder,
+          meta.gid,
+          mangaFolder
+        );
+        if (existingArch && preStart === 1 && preEnd === knownPages) {
+          await saveDownloadedGalleryRecord(meta.gid, {
+            title: meta.rawTitle || meta.title,
+            archiveName: existingArch.relPath,
+            pagesCount: knownPages,
+            totalPages: knownPages,
+            complete: true
+          });
+          return {
+            skippedAll: true,
+            skippedCount: knownPages,
+            downloadedCount: 0,
+            nestedRelPath,
+            mangaFolder,
+            archiveName: existingArch.relPath
+          };
+        }
+      }
+    }
+
     const atHomeRef = {
-      current: await MD.fetchAtHomeServer(meta.chapterId, false, mdFetchJsonViaContentOrBg)
+      current: await fetchAtHomeThrottled(meta.chapterId, false)
     };
     const apiDataLen = Array.isArray(atHomeRef.current?.chapter?.data)
       ? atHomeRef.current.chapter.data.length
       : 0;
-    const effectiveTotalPages = apiDataLen || meta.totalPages || 0;
+    const effectiveTotalPages = apiDataLen || knownPages || 0;
     if (effectiveTotalPages <= 0) {
       throw new Error("В этой главе MangaDex нет доступных страниц");
     }
@@ -2290,10 +2575,7 @@
     const effEnd = Math.max(effStart, Math.min(effectiveTotalPages, Number(endPage || effectiveTotalPages)));
     const totalToDownload = effEnd - effStart + 1;
 
-    let targetChapterDirHandle = null;
-    let existingPagesMap = new Map();
-
-    if (!forceRedownload && settings.smartResume !== false && rootHandle) {
+    if (!forceRedownload && settings.smartResume !== false && rootHandle && knownPages <= 0) {
       if (settings.saveMode === "folder") {
         const existingSub = await findExistingMangaSubfolderHandle(
           rootHandle,
@@ -2436,7 +2718,7 @@
           );
         }
 
-        const { resp, usedUrl } = await fetchMangaDexPageWithRetry({
+        const { bytes, contentType, usedUrl } = await fetchMangaDexPageWithRetry({
           chapterId: meta.chapterId,
           pageNumber: page,
           atHomeRef,
@@ -2447,7 +2729,7 @@
           }
         });
 
-        const rawInfo = extractOriginalBaseName(usedUrl, resp.contentType, page);
+        const rawInfo = extractOriginalBaseName(usedUrl, contentType, page);
         const cleanStem = MD.shortenMangaDexStem(rawInfo.stem);
         const entryFileName = formatEntryName(
           page,
@@ -2456,7 +2738,6 @@
           rawInfo.ext,
           settings.fileTemplate
         );
-        const bytes = base64ToUint8Array(resp.base64);
 
         if (settings.saveMode === "folder" && targetChapterDirHandle) {
           const fh = await targetChapterDirHandle.getFileHandle(entryFileName, { create: true });
@@ -2863,6 +3144,7 @@
           }
           mdTitleState.statusById.set(ch.chapterId, {
             state: "ok",
+            skipped: Boolean(res.skippedAll),
             text: settings.saveMode === "folder" ? "✅ В папке" : "✅ Архив"
           });
         } catch (chErr) {
@@ -2885,7 +3167,7 @@
           `Обработано глав: ${idx + 1} из ${selectedChapters.length} (скачано: ${completedChapters}, пропущено: ${skippedChapters}, ошибок: ${failedChapters})`
         );
 
-        if (idx < selectedChapters.length - 1) {
+        if (idx < selectedChapters.length - 1 && !mdTitleState.statusById.get(ch.chapterId)?.skipped) {
           await sleep(450);
         }
       }
@@ -3164,6 +3446,91 @@
     });
   }
 
+  function extractMangaDexChapterMetaFromDom(chapterId) {
+    try {
+      const cleanId = String(chapterId || "").toLowerCase();
+      const mangaLink =
+        document.querySelector("a.reader--header-manga") ||
+        document.querySelector("a[href^='/title/']");
+      const mangaHref = mangaLink?.getAttribute("href") || "";
+      const mMatch = mangaHref.match(
+        /\/title\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+      );
+      const mangaId = mMatch ? mMatch[1].toLowerCase() : "";
+      let mangaRawTitle = mangaLink?.textContent?.trim() || "";
+      if (!mangaRawTitle) {
+        const titleClean = String(document.title || "")
+          .replace(/\s*-\s*MangaDex\s*$/i, "")
+          .replace(/^\d+\s*\|\s*/, "");
+        const dashParts = titleClean.split(" - ");
+        if (dashParts.length >= 2) {
+          mangaRawTitle = dashParts.slice(1).join(" - ").trim();
+        }
+      }
+      if (!mangaRawTitle) return null;
+
+      const chapterTitle =
+        document.querySelector(".reader--header-title")?.textContent?.trim() || "";
+      const bodyText = document.querySelector("div.md--reader-wrap")?.textContent || "";
+      const volMatch = bodyText.match(/\bVol\.\s*([\d.]+)/i);
+      const chMatch =
+        bodyText.match(/\bCh\.\s*([\d.]+)/i) ||
+        String(document.title || "").match(/\bChapter\s+([\d.]+)/i);
+      const pgMatch = bodyText.match(/\bPg\.\s*\d+\s*\/\s*(\d+)/i);
+      const domPagesCount = document.querySelectorAll("div.md--page").length;
+      const totalPages = pgMatch ? Number(pgMatch[1]) : domPagesCount;
+
+      const volume = volMatch ? volMatch[1] : "";
+      const chapter = chMatch ? chMatch[1] : "";
+      const chapterFolderName = MD.formatChapterFolderName({
+        volume,
+        chapter,
+        title: chapterTitle
+      });
+      const groups = Array.from(document.querySelectorAll("div.md--reader-wrap a.group-tag"))
+        .map((a) => a.textContent?.trim() || "")
+        .filter(Boolean);
+      const uniqueGroups = Array.from(new Set(groups));
+      const cleanMangaTitle = sanitizeName(mangaRawTitle, 95);
+
+      return {
+        source: "mangadex",
+        mode: "md_chapter",
+        gid: `md:${cleanId}`,
+        shortId: cleanId.slice(0, 8),
+        chapterId: cleanId,
+        mangaId,
+        mangaRawTitle,
+        mangaTitle: cleanMangaTitle,
+        chapterFolderName,
+        rawTitle: `${mangaRawTitle} — ${chapterFolderName}`,
+        title: cleanMangaTitle,
+        jpTitle: "",
+        volume,
+        chapter,
+        chapterTitle,
+        translatedLanguage: "en",
+        languageIso: "en",
+        scanlationGroups: uniqueGroups,
+        uploader: "",
+        authors: [],
+        artists: [],
+        description: "",
+        year: null,
+        tags: {},
+        externalUrl: "",
+        isExternal: false,
+        isUnavailable: false,
+        galleryUrl: `https://mangadex.org/chapter/${cleanId}`,
+        mangaUrl: mangaId ? `https://mangadex.org/title/${mangaId}` : "",
+        totalPages: Math.max(0, Number(totalPages || 0)),
+        startPage: 1
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async function mountMangaDexChapterPanel(route, allowBodyFallback = false) {
     if (instanceAborted || !document.body) return false;
     const anchor = findMangaDexChapterAnchor();
@@ -3201,7 +3568,7 @@
       <div class="mhs-controls">
         <div class="mhs-field">
           <label>Страницы:</label>
-          <input type="number" class="mhs-input" id="mhs-start" min="1" value="${initialMeta.startPage || 1}" />
+          <input type="number" class="mhs-input" id="mhs-start" min="1" value="1" />
           <span>—</span>
           <input type="number" class="mhs-input" id="mhs-end" min="1" value="1" />
         </div>
@@ -3249,40 +3616,43 @@
     updateFolderBtnLabel("", "missing");
     startMdReattachObserver(panel, findMangaDexChapterAnchor, route.routeKey);
 
+    let settings = {};
     try {
-      const settings = await initCommonMangaDexPanelState(panel, null);
+      settings = await initCommonMangaDexPanelState(panel, null);
       const chapterMeta = await MD.fetchChapterMeta(
         route.chapterId,
-        route.startPage,
+        1,
         mdFetchJsonViaContentOrBg
       );
       if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
 
       state.meta = chapterMeta;
       const langTag = (chapterMeta.translatedLanguage || "en").toUpperCase();
-      uiEls.badgeMeta.textContent = `MangaDex • ${chapterMeta.chapterFolderName} • ${chapterMeta.totalPages} стр. • ${langTag}`;
+      const pagesText = chapterMeta.totalPages > 0 ? `${chapterMeta.totalPages} стр.` : "стр. по серверу";
+      uiEls.badgeMeta.textContent = `MangaDex • ${chapterMeta.chapterFolderName} • ${pagesText} • ${langTag}`;
 
       const previewPath = resolveMetaFolderPath(chapterMeta, settings?.folderTemplate || "{title}");
       uiEls.folderPreview.textContent = `Папка: ${previewPath}`;
       uiEls.folderPreview.title = previewPath;
       state.lastMatchedSubpath = previewPath;
 
-      if (chapterMeta.isExternal || chapterMeta.isUnavailable || chapterMeta.totalPages <= 0) {
+      if (chapterMeta.isExternal || chapterMeta.isUnavailable) {
         uiEls.startBtn.disabled = true;
         uiEls.startBtn.textContent = "Недоступно";
         syncUI(
           chapterMeta.externalUrl
             ? `Глава размещена на внешнем сайте (${chapterMeta.externalUrl}) — скачивание с MangaDex невозможно.`
-            : "В этой главе нет доступных страниц на MangaDex.",
+            : "Эта глава недоступна на серверах MangaDex.",
           true
         );
         return true;
       }
 
-      uiEls.startInput.max = String(chapterMeta.totalPages);
-      uiEls.startInput.value = String(Math.min(chapterMeta.totalPages, chapterMeta.startPage || 1));
-      uiEls.endInput.max = String(chapterMeta.totalPages);
-      uiEls.endInput.value = String(chapterMeta.totalPages);
+      const maxPg = Math.max(1, Number(chapterMeta.totalPages || 1));
+      uiEls.startInput.max = String(maxPg);
+      uiEls.startInput.value = "1";
+      uiEls.endInput.max = String(maxPg);
+      uiEls.endInput.value = String(maxPg);
       uiEls.startBtn.disabled = false;
       uiEls.startBtn.textContent = "Скачать";
       syncUI("Готов к работе", false);
@@ -3290,7 +3660,28 @@
       await refreshExistingStatusOnPanel(settings?.folderTemplate || "{title}");
     } catch (err) {
       if (instanceAborted || mountSeq !== activeMdRouteMountSeq || !uiEls) return true;
-      syncUI(`Ошибка загрузки главы MangaDex: ${err?.message || String(err)}`, true);
+      const domFallback = extractMangaDexChapterMetaFromDom(route.chapterId);
+      if (domFallback && domFallback.totalPages > 0) {
+        state.meta = domFallback;
+        uiEls.badgeMeta.textContent = `MangaDex • ${domFallback.chapterFolderName} • ${domFallback.totalPages} стр.`;
+        const previewPath = resolveMetaFolderPath(domFallback, settings?.folderTemplate || "{title}");
+        uiEls.folderPreview.textContent = `Папка: ${previewPath}`;
+        uiEls.folderPreview.title = previewPath;
+        state.lastMatchedSubpath = previewPath;
+        uiEls.startInput.max = String(domFallback.totalPages);
+        uiEls.startInput.value = "1";
+        uiEls.endInput.max = String(domFallback.totalPages);
+        uiEls.endInput.value = String(domFallback.totalPages);
+        uiEls.startBtn.disabled = false;
+        uiEls.startBtn.textContent = "Скачать";
+        syncUI(
+          `Метаданные прочитаны со страницы (${err?.message || "API недоступен"}). Можно скачивать.`,
+          true
+        );
+        await refreshExistingStatusOnPanel(settings?.folderTemplate || "{title}");
+      } else {
+        syncUI(`Ошибка загрузки главы MangaDex: ${err?.message || String(err)}`, true);
+      }
     }
 
     return true;
@@ -3338,13 +3729,14 @@
     }
 
     visible.forEach((ch, idx) => {
+      const isDisabledRow = Boolean(ch.isExternal || ch.isUnavailable);
       const row = document.createElement("label");
-      row.className = `mhs-md-chapter-row${ch.isExternal || ch.pages <= 0 ? " mhs-md-external" : ""}`;
+      row.className = `mhs-md-chapter-row${isDisabledRow ? " mhs-md-external" : ""}`;
       row.dataset.chId = ch.chapterId;
 
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.disabled = Boolean(ch.isExternal || ch.pages <= 0);
+      cb.disabled = isDisabledRow;
       cb.checked = !cb.disabled && mdTitleState.selectedIds.has(ch.chapterId);
       cb.addEventListener("click", (ev) => {
         if (ev.shiftKey && mdTitleState.lastClickedIndex >= 0) {
@@ -3353,7 +3745,7 @@
           const targetChecked = cb.checked;
           for (let i = from; i <= to; i++) {
             const item = visible[i];
-            if (!item || item.isExternal || item.pages <= 0) continue;
+            if (!item || item.isExternal || item.isUnavailable) continue;
             if (targetChecked) mdTitleState.selectedIds.add(item.chapterId);
             else mdTitleState.selectedIds.delete(item.chapterId);
           }
@@ -3390,7 +3782,11 @@
       metaSpan.appendChild(langPill);
 
       const pagesSpan = document.createElement("span");
-      pagesSpan.textContent = ch.isExternal ? "Внешняя" : `${ch.pages} стр.`;
+      pagesSpan.textContent = ch.isExternal
+        ? "Внешняя"
+        : ch.pages > 0
+          ? `${ch.pages} стр.`
+          : "— стр.";
       metaSpan.appendChild(pagesSpan);
 
       const statusEl = document.createElement("span");
@@ -3593,7 +3989,7 @@
       mdTitleState.selectedLang = langSelect.value;
       mdTitleState.selectedIds.clear();
       for (const ch of getFilteredMdChapters()) {
-        if (!ch.isExternal && ch.pages > 0) {
+        if (!ch.isExternal && !ch.isUnavailable) {
           mdTitleState.selectedIds.add(ch.chapterId);
         }
       }
@@ -3602,7 +3998,7 @@
 
     btnSelAll.addEventListener("click", () => {
       for (const ch of getFilteredMdChapters()) {
-        if (!ch.isExternal && ch.pages > 0) mdTitleState.selectedIds.add(ch.chapterId);
+        if (!ch.isExternal && !ch.isUnavailable) mdTitleState.selectedIds.add(ch.chapterId);
       }
       renderMdChapterList();
     });
@@ -3610,7 +4006,7 @@
     btnSelMissing.addEventListener("click", () => {
       mdTitleState.selectedIds.clear();
       for (const ch of getFilteredMdChapters()) {
-        if (ch.isExternal || ch.pages <= 0) continue;
+        if (ch.isExternal || ch.isUnavailable) continue;
         const st = mdTitleState.statusById.get(ch.chapterId);
         if (!st || st.state !== "ok") {
           mdTitleState.selectedIds.add(ch.chapterId);
@@ -3629,7 +4025,7 @@
       const toVal = chToInput.value !== "" ? Number(chToInput.value) : Infinity;
       mdTitleState.selectedIds.clear();
       for (const ch of getFilteredMdChapters()) {
-        if (ch.isExternal || ch.pages <= 0) continue;
+        if (ch.isExternal || ch.isUnavailable) continue;
         const num = Number.parseFloat(ch.chapter || "");
         if (Number.isFinite(num) && num >= fromVal && num <= toVal) {
           mdTitleState.selectedIds.add(ch.chapterId);
@@ -3694,7 +4090,7 @@
       langSelect.value = mdTitleState.selectedLang;
 
       for (const ch of getFilteredMdChapters()) {
-        if (!ch.isExternal && ch.pages > 0) {
+        if (!ch.isExternal && !ch.isUnavailable) {
           mdTitleState.selectedIds.add(ch.chapterId);
         }
       }
@@ -3732,12 +4128,8 @@
     }
 
     if (nextKey === activeMdRouteKey && document.getElementById("mhs-root-panel")) {
-      if (route.type === "chapter" && !state.running && state.meta && uiEls?.startInput) {
-        state.meta.startPage = route.startPage;
-        uiEls.startInput.value = String(
-          Math.min(state.meta.totalPages || route.startPage, route.startPage)
-        );
-      }
+      // В режиме Long Strip прокрутка ридера меняет URL (/chapter/<uuid>/<page>),
+      // но сбрасывать стартовую страницу скачивания с 1 на текущую прокрученную нельзя.
       return;
     }
 
