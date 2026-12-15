@@ -71,6 +71,9 @@
   }
 
   function getSanitizeNameFn() {
+    if (globalThis.MHS_SHARED && typeof globalThis.MHS_SHARED.sanitizeName === "function") {
+      return globalThis.MHS_SHARED.sanitizeName;
+    }
     if (globalThis.MHS_PARSER && typeof globalThis.MHS_PARSER.sanitizeName === "function") {
       return globalThis.MHS_PARSER.sanitizeName;
     }
@@ -142,15 +145,26 @@
       }
     }
 
+    const availableTranslatedLanguages = Array.isArray(attrs.availableTranslatedLanguages)
+      ? Array.from(
+          new Set(
+            attrs.availableTranslatedLanguages
+              .map((l) => String(l || "").trim().toLowerCase())
+              .filter(Boolean)
+          )
+        )
+      : [];
+
     return {
       source: "mangadex",
       mangaId,
       rawTitle,
-      title: sanitizeName(rawTitle, 95),
+      title: sanitizeName(rawTitle, MD_MANGA_FOLDER_MAX_LEN),
       jpTitle,
       description,
       year: attrs.year ? Number(attrs.year) : null,
       originalLanguage: attrs.originalLanguage || "",
+      availableTranslatedLanguages,
       tags,
       authors,
       artists,
@@ -158,12 +172,19 @@
     };
   }
 
-  function formatChapterFolderName({ volume, chapter, title } = {}) {
+  // Безопасные лимиты вложенного пути MangaDex для совместимости с Windows MAX_PATH (260)
+  // и не-longPathAware приложениями (Chrome, Edge, Проводник): <= 70 + 1 + 75 + 1 + 46 = 193 отн. символов.
+  const MD_MANGA_FOLDER_MAX_LEN = 70;
+  const MD_CHAPTER_FOLDER_MAX_LEN = 75;
+  const MD_STEM_MAX_LEN = 36;
+
+  function formatChapterBaseName({ volume, chapter, title, chapterTitle } = {}) {
     const sanitizeName = getSanitizeNameFn();
     const parts = [];
     const volStr = volume !== null && volume !== undefined ? String(volume).trim() : "";
     const chStr = chapter !== null && chapter !== undefined ? String(chapter).trim() : "";
-    const titleStr = title !== null && title !== undefined ? String(title).trim() : "";
+    const rawTitleVal = chapterTitle !== undefined ? chapterTitle : title;
+    const titleStr = rawTitleVal !== null && rawTitleVal !== undefined ? String(rawTitleVal).trim() : "";
 
     if (volStr) parts.push(`Vol. ${volStr}`);
     if (chStr) parts.push(`Ch. ${chStr}`);
@@ -173,13 +194,140 @@
     return sanitizeName(parts.join(" "), 95);
   }
 
-  function buildMangaDexMangaFolder(folderTemplate, mangaId, mangaTitle) {
-    const buildFolderPath = getBuildFolderPathFn();
-    return buildFolderPath(
-      folderTemplate || "{title}",
-      String(mangaId || "").slice(0, 8),
-      mangaTitle
+  function formatChapterFolderName({
+    volume,
+    chapter,
+    title,
+    chapterTitle,
+    translatedLanguage,
+    languageIso,
+    scanlationGroups,
+    group,
+    uploader,
+    shortId,
+    chapterId,
+    disambiguateId = false
+  } = {}) {
+    const sanitizeName = getSanitizeNameFn();
+    const maxLen = MD_CHAPTER_FOLDER_MAX_LEN;
+    const volStr = volume !== null && volume !== undefined ? String(volume).trim() : "";
+    const chStr = chapter !== null && chapter !== undefined ? String(chapter).trim() : "";
+    const rawTitleVal = chapterTitle !== undefined ? chapterTitle : title;
+    const titleStr = rawTitleVal !== null && rawTitleVal !== undefined ? String(rawTitleVal).trim() : "";
+
+    const prefixParts = [];
+    if (volStr) prefixParts.push(`Vol. ${volStr}`);
+    if (chStr) prefixParts.push(`Ch. ${chStr}`);
+    if (!volStr && !chStr) prefixParts.push("Oneshot");
+    const prefixStr = sanitizeName(prefixParts.join(" "), 30);
+
+    const langRaw = String(translatedLanguage || languageIso || "").trim().toUpperCase();
+    const firstGroup = Array.isArray(scanlationGroups)
+      ? scanlationGroups.find((g) => typeof g === "string" && g.trim()) || ""
+      : typeof group === "string"
+        ? group.trim()
+        : "";
+    const uploaderStr = typeof uploader === "string" ? uploader.trim() : "";
+    const hasReleaseMeta = Boolean(
+      langRaw ||
+        firstGroup ||
+        uploaderStr ||
+        scanlationGroups !== undefined ||
+        uploader !== undefined ||
+        chapterId ||
+        shortId
     );
+    const groupRaw = firstGroup || uploaderStr || (hasReleaseMeta ? "No Group" : "");
+
+    const suffixParts = [];
+    if (langRaw) {
+      suffixParts.push(`[${sanitizeName(langRaw, 10)}]`);
+    }
+    if (groupRaw) {
+      suffixParts.push(`[${sanitizeName(groupRaw, 22)}]`);
+    }
+    if (disambiguateId) {
+      const idStr = String(shortId || (chapterId ? String(chapterId).slice(0, 8) : "")).trim();
+      if (idStr) {
+        suffixParts.push(`[${sanitizeName(idStr, 10)}]`);
+      }
+    }
+    const suffixStr = suffixParts.join(" ");
+
+    let titleSegment = "";
+    if (titleStr) {
+      const cleanTitle = sanitizeName(titleStr, maxLen);
+      const reserved = prefixStr.length + (suffixStr ? suffixStr.length + 1 : 0) + 3;
+      const budget = maxLen - reserved;
+      if (budget >= 4) {
+        const trimmed = sanitizeName(cleanTitle.slice(0, budget), budget);
+        if (trimmed) {
+          titleSegment = `- ${trimmed}`;
+        }
+      }
+    }
+
+    return sanitizeName([prefixStr, titleSegment, suffixStr].filter(Boolean).join(" "), maxLen);
+  }
+
+  function disambiguateChapterFolderNames(chapters) {
+    if (!Array.isArray(chapters) || chapters.length <= 1) return chapters;
+    const counts = new Map();
+    for (const ch of chapters) {
+      const key = String(ch?.chapterFolderName || "").toLowerCase();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+
+    const used = new Set();
+    for (const ch of chapters) {
+      if (!ch) continue;
+      const key = String(ch.chapterFolderName || "").toLowerCase();
+      if ((counts.get(key) || 0) > 1) {
+        let nextName = formatChapterFolderName({
+          volume: ch.volume,
+          chapter: ch.chapter,
+          chapterTitle: ch.chapterTitle,
+          translatedLanguage: ch.translatedLanguage,
+          languageIso: ch.languageIso,
+          scanlationGroups: ch.scanlationGroups,
+          uploader: ch.uploader,
+          shortId: ch.shortId,
+          chapterId: ch.chapterId,
+          disambiguateId: true
+        });
+        let seq = 2;
+        while (used.has(nextName.toLowerCase())) {
+          const suffix = `_${seq++}`;
+          nextName = getSanitizeNameFn()(
+            nextName.slice(0, MD_CHAPTER_FOLDER_MAX_LEN - suffix.length) + suffix,
+            MD_CHAPTER_FOLDER_MAX_LEN
+          );
+        }
+        ch.chapterFolderName = nextName;
+        if (ch.mangaRawTitle) {
+          ch.rawTitle = `${ch.mangaRawTitle} — ${nextName}`;
+        }
+      }
+      used.add(String(ch.chapterFolderName || "").toLowerCase());
+    }
+    return chapters;
+  }
+
+  function buildMangaDexMangaFolder(folderTemplate, mangaId, mangaTitle) {
+    const sanitizeName = getSanitizeNameFn();
+    const buildFolderPath = getBuildFolderPathFn();
+    const shortMangaId = String(mangaId || "").slice(0, 8);
+    const built = buildFolderPath(
+      folderTemplate || "{title}",
+      shortMangaId,
+      sanitizeName(mangaTitle || "Manga", MD_MANGA_FOLDER_MAX_LEN)
+    );
+    return String(built || "Manga")
+      .split("/")
+      .filter(Boolean)
+      .map((part) => sanitizeName(part, MD_MANGA_FOLDER_MAX_LEN))
+      .join("/");
   }
 
   function buildMangaDexFolderPath(folderTemplate, mangaMeta, chapterMeta) {
@@ -255,17 +403,19 @@
     const raw = String(stem || "");
     const m = raw.match(/^([a-zA-Z]?\d+)-([a-f0-9]{16,})$/i);
     if (m) {
-      return `${m[1]}-${m[2].slice(0, 8)}`;
+      return `${m[1]}-${m[2].slice(0, 8)}`.slice(0, MD_STEM_MAX_LEN);
     }
-    return raw;
+    return raw.length > MD_STEM_MAX_LEN ? raw.slice(0, MD_STEM_MAX_LEN) : raw;
   }
 
-  function isMangaDexHotlinkPlaceholder({
-    contentType = "",
-    byteLength = 0,
-    etag = "",
-    url = ""
-  } = {}) {
+  function isMangaDexHotlinkPlaceholder(opts = {}) {
+    if (
+      globalThis.MHS_SHARED &&
+      typeof globalThis.MHS_SHARED.isMangaDexHotlinkPlaceholder === "function"
+    ) {
+      return globalThis.MHS_SHARED.isMangaDexHotlinkPlaceholder(opts);
+    }
+    const { contentType = "", byteLength = 0, etag = "", url = "" } = opts;
     const cleanEtag = String(etag || "").toLowerCase();
     if (cleanEtag.includes("5ed7c990-e858")) {
       return true;
@@ -335,12 +485,20 @@
             await sleepMs(computeRateLimitWaitMs(res, attempt));
             continue;
           }
-          throw new Error(`MangaDex API HTTP ${res.status}`);
+          const httpErr = new Error(`MangaDex API HTTP ${res.status}`);
+          httpErr.status = res.status;
+          if (!retryable) {
+            httpErr.nonRetryable = true;
+          }
+          throw httpErr;
         }
 
         return await res.json();
       } catch (err) {
         clearTimeout(timer);
+        if (err && err.nonRetryable) {
+          throw err;
+        }
         if (err && err.name === "AbortError") {
           lastErr = new Error(`Таймаут запроса к MangaDex API (${Math.round(MD_FETCH_TIMEOUT_MS / 1000)} с)`);
         } else {
@@ -383,19 +541,31 @@
     const externalUrl = attrs.externalUrl ? String(attrs.externalUrl).trim() : "";
     const isUnavailable = Boolean(attrs.isUnavailable);
     const pages = Number(attrs.pages || 0);
-    const chapterFolderName = formatChapterFolderName({ volume, chapter, title: chapterTitle });
+    const shortId = chapterId.slice(0, 8);
+    const legacyChapterFolderName = formatChapterBaseName({ volume, chapter, title: chapterTitle });
+    const chapterFolderName = formatChapterFolderName({
+      volume,
+      chapter,
+      chapterTitle,
+      translatedLanguage,
+      scanlationGroups,
+      uploader,
+      shortId,
+      chapterId
+    });
     const mangaId = String(mangaRel?.id || fallbackMangaId || "").toLowerCase();
 
     return {
       chapterId,
       gid: `md:${chapterId}`,
-      shortId: chapterId.slice(0, 8),
+      shortId,
       mangaId,
       mangaRel,
       volume,
       chapter,
       chapterTitle,
       chapterFolderName,
+      legacyChapterFolderName,
       translatedLanguage,
       languageIso: translatedLanguage || "en",
       scanlationGroups,
@@ -451,6 +621,7 @@
       mangaRawTitle: mangaMeta.rawTitle,
       mangaTitle: mangaMeta.title,
       chapterFolderName: chDesc.chapterFolderName,
+      legacyChapterFolderName: chDesc.legacyChapterFolderName,
       rawTitle: `${mangaMeta.rawTitle} — ${chDesc.chapterFolderName}`,
       title: sanitizeName(mangaMeta.rawTitle, 95),
       jpTitle: mangaMeta.jpTitle,
@@ -465,6 +636,7 @@
       artists: mangaMeta.artists,
       description: mangaMeta.description,
       year: mangaMeta.year,
+      originalLanguage: mangaMeta.originalLanguage || "",
       tags: mangaMeta.tags,
       externalUrl: chDesc.externalUrl,
       isExternal: chDesc.isExternal,
@@ -489,7 +661,7 @@
     return json;
   }
 
-  async function fetchMangaWithChapters(mangaId, fetchJson = defaultFetchJson, onProgress = null) {
+  async function fetchMangaInfo(mangaId, fetchJson = defaultFetchJson) {
     const cleanMangaId = String(mangaId || "").toLowerCase();
     const mangaRes = await fetchJson(
       `${MD_API_BASE}/manga/${encodeURIComponent(
@@ -499,17 +671,38 @@
     if (!mangaRes || mangaRes.result !== "ok" || !mangaRes.data) {
       throw new Error("Не удалось загрузить информацию о манге с MangaDex");
     }
+    return extractMangaMetadata(mangaRes.data);
+  }
 
-    const mangaMeta = extractMangaMetadata(mangaRes.data);
+  async function fetchMangaFeed(
+    mangaMeta,
+    { lang = "__all__", maxChapters = null } = {},
+    fetchJson = defaultFetchJson,
+    onProgress = null
+  ) {
+    const cleanMangaId = String(mangaMeta?.mangaId || "").toLowerCase();
+    const cleanLang = String(lang || "__all__").trim().toLowerCase();
+    const isSingleLang = Boolean(cleanLang && cleanLang !== "__all__");
+    const cap =
+      Number(maxChapters) > 0
+        ? Number(maxChapters)
+        : isSingleLang
+          ? 10000
+          : 5000;
+
     const chapters = [];
     const limit = 500;
     let offset = 0;
     let total = Infinity;
 
-    while (offset < total && offset < 5000) {
+    while (offset < total && offset < cap) {
+      const langParam = isSingleLang
+        ? `&translatedLanguage[]=${encodeURIComponent(cleanLang)}`
+        : "";
       const feedUrl =
         `${MD_API_BASE}/manga/${encodeURIComponent(cleanMangaId)}/feed` +
         `?limit=${limit}&offset=${offset}` +
+        `${langParam}` +
         `&order[volume]=asc&order[chapter]=asc` +
         `&includes[]=scanlation_group&includes[]=user` +
         `&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic` +
@@ -519,7 +712,7 @@
         break;
       }
 
-      total = Number(feedRes.total || feedRes.data.length);
+      total = Number(feedRes.total ?? feedRes.data.length);
       for (const ch of feedRes.data) {
         const desc = normalizeChapterDescriptor(ch, cleanMangaId);
         chapters.push({
@@ -532,6 +725,7 @@
           artists: mangaMeta.artists,
           description: mangaMeta.description,
           year: mangaMeta.year,
+          originalLanguage: mangaMeta.originalLanguage || "",
           tags: mangaMeta.tags,
           mangaUrl: mangaMeta.mangaUrl,
           galleryUrl: `${MD_ORIGIN}/chapter/${desc.chapterId}`,
@@ -541,26 +735,84 @@
       }
 
       if (typeof onProgress === "function") {
-        onProgress(chapters.length, total);
+        onProgress(chapters.length, Number.isFinite(total) ? total : chapters.length);
       }
 
       if (feedRes.data.length < limit) break;
       offset += feedRes.data.length;
-      await sleepMs(220);
+      if (offset < total && offset < cap) {
+        await sleepMs(220);
+      }
     }
 
     chapters.sort(compareChaptersNatural);
+    disambiguateChapterFolderNames(chapters);
+
+    const effectiveTotal = Number.isFinite(total) ? total : chapters.length;
+    return {
+      chapters,
+      total: effectiveTotal,
+      truncated: effectiveTotal > chapters.length,
+      lang: isSingleLang ? cleanLang : "__all__"
+    };
+  }
+
+  async function fetchMangaWithChapters(
+    mangaId,
+    fetchJson = defaultFetchJson,
+    onProgress = null,
+    options = {}
+  ) {
+    const mangaMeta = await fetchMangaInfo(mangaId, fetchJson);
+    const avail = Array.isArray(mangaMeta.availableTranslatedLanguages)
+      ? mangaMeta.availableTranslatedLanguages
+      : [];
+
+    let targetLang = String(options?.lang || "").trim().toLowerCase();
+    if (!targetLang && options?.preferSingleLanguage && avail.length > 0) {
+      const pref = String(options?.preferredLang || "").trim().toLowerCase();
+      if (pref && avail.includes(pref)) targetLang = pref;
+      else if (avail.includes("en")) targetLang = "en";
+      else targetLang = avail[0];
+    }
+    if (!targetLang) targetLang = "__all__";
+
+    const feed = await fetchMangaFeed(
+      mangaMeta,
+      { lang: targetLang, maxChapters: options?.maxChapters || null },
+      fetchJson,
+      onProgress
+    );
 
     const langCounts = new Map();
-    for (const ch of chapters) {
+    for (const code of avail) {
+      langCounts.set(code, null);
+    }
+    for (const ch of feed.chapters) {
       const lang = ch.translatedLanguage || "unknown";
       langCounts.set(lang, (langCounts.get(lang) || 0) + 1);
     }
+    if (targetLang !== "__all__" && !langCounts.has(targetLang)) {
+      langCounts.set(targetLang, feed.chapters.length);
+    }
+
     const languages = Array.from(langCounts.entries())
       .map(([code, count]) => ({ code, count }))
-      .sort((a, b) => b.count - a.count);
+      .sort((a, b) => {
+        const ca = typeof a.count === "number" ? a.count : -1;
+        const cb = typeof b.count === "number" ? b.count : -1;
+        if (ca !== cb) return cb - ca;
+        return a.code.localeCompare(b.code);
+      });
 
-    return { mangaMeta, chapters, languages };
+    return {
+      mangaMeta,
+      chapters: feed.chapters,
+      languages,
+      total: feed.total,
+      truncated: feed.truncated,
+      loadedLang: feed.lang
+    };
   }
 
   function readPreferredMangaDexLanguage() {
@@ -591,7 +843,9 @@
     pickLocalizedString,
     extractJpTitle,
     extractMangaMetadata,
+    formatChapterBaseName,
     formatChapterFolderName,
+    disambiguateChapterFolderNames,
     buildMangaDexMangaFolder,
     buildMangaDexFolderPath,
     compareChaptersNatural,
@@ -602,6 +856,8 @@
     normalizeChapterDescriptor,
     fetchChapterMeta,
     fetchAtHomeServer,
+    fetchMangaInfo,
+    fetchMangaFeed,
     fetchMangaWithChapters,
     readPreferredMangaDexLanguage
   };

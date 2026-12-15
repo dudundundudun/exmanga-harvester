@@ -197,8 +197,12 @@
       </select>
     </div>
     <div class="row">
-      <label>Пауза между стр. (мс):</label>
+      <label>Пауза ExHentai (мс):</label>
       <input type="number" id="delay-ms" min="1050" step="100" value="1200" />
+    </div>
+    <div class="row">
+      <label>Пауза MangaDex (мс):</label>
+      <input type="number" id="md-delay-ms" min="150" step="50" value="350" />
     </div>
     <div class="row">
       <label>Повторы зеркала (nl):</label>
@@ -232,6 +236,7 @@
     </div>
   </div>
 
+  <script src="shared.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

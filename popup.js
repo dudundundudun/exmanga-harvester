@@ -11,6 +11,7 @@ const els = {
   quality: document.getElementById("quality"),
   fileTemplate: document.getElementById("file-template"),
   delayMs: document.getElementById("delay-ms"),
+  mdDelayMs: document.getElementById("md-delay-ms"),
   maxRetries: document.getElementById("max-retries"),
   smartResume: document.getElementById("smart-resume"),
   includeComicInfo: document.getElementById("include-comicinfo"),
@@ -29,7 +30,15 @@ let initializedForGid = null;
 let initializedTotalPages = 0;
 let lastFolderPermState = "missing";
 let isPolling = false;
+let popupNoticeUntil = 0;
 const autoInjectAttemptedTabs = new Set();
+
+function showPopupNotice(text, durationMs = 7000) {
+  popupNoticeUntil = Date.now() + durationMs;
+  if (els.statusText) {
+    els.statusText.textContent = text;
+  }
+}
 
 function isSupportedGalleryUrl(url) {
   const u = String(url || "");
@@ -50,6 +59,7 @@ async function loadSettings() {
   if (s.quality) els.quality.value = s.quality;
   if (s.fileTemplate) els.fileTemplate.value = s.fileTemplate;
   if (s.delayMs) els.delayMs.value = s.delayMs;
+  if (els.mdDelayMs && s.mdDelayMs !== undefined) els.mdDelayMs.value = s.mdDelayMs;
   if (s.maxRetries !== undefined) els.maxRetries.value = s.maxRetries;
   els.smartResume.checked = s.smartResume !== false;
   els.includeComicInfo.checked = s.includeComicInfo !== false;
@@ -64,12 +74,12 @@ async function saveSettings() {
   const existing = existingRes?.harvesterSettings || {};
   const prevPath = String(existing.baseFolderFullPath || "").trim();
   const nextPath = els.baseFolderFullPath ? els.baseFolderFullPath.value.trim() : prevPath;
-  const nextLeaf = nextPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-  const syncedName = String(existing.syncedHandleName || "").trim();
   const changedFolder =
     Boolean(nextPath) &&
     nextPath.toLowerCase() !== prevPath.toLowerCase() &&
-    (!syncedName || nextLeaf.toLowerCase() !== syncedName.toLowerCase() || Boolean(prevPath));
+    (globalThis.MHS_SHARED?.computeNeedsFolderSync
+      ? globalThis.MHS_SHARED.computeNeedsFolderSync(existing, nextPath)
+      : true);
 
   const settings = {
     ...existing,
@@ -81,6 +91,7 @@ async function saveSettings() {
     quality: els.quality.value,
     fileTemplate: els.fileTemplate.value,
     delayMs: Math.max(1050, Number(els.delayMs.value || 1200)),
+    mdDelayMs: Math.max(150, Number(els.mdDelayMs ? els.mdDelayMs.value || 350 : (existing.mdDelayMs ?? 350))),
     maxRetries: Math.max(0, Number(els.maxRetries.value ?? 3)),
     smartResume: Boolean(els.smartResume.checked),
     includeComicInfo: Boolean(els.includeComicInfo.checked)
@@ -99,6 +110,7 @@ for (const input of [
   els.quality,
   els.fileTemplate,
   els.delayMs,
+  els.mdDelayMs,
   els.maxRetries,
   els.smartResume,
   els.includeComicInfo
@@ -115,30 +127,33 @@ if (els.btnBrowseBasePath) {
     chrome.runtime.sendMessage(
       {
         action: "pickFolderViaNative",
-        initialDir: els.baseFolderFullPath ? els.baseFolderFullPath.value : ""
+        initialDir: els.baseFolderFullPath ? els.baseFolderFullPath.value : "",
+        tabId: activeTabId && isSupportedGalleryTab ? activeTabId : null
       },
       (resp) => {
         els.btnBrowseBasePath.disabled = false;
         if (chrome.runtime.lastError) {
-          els.statusText.textContent = `Ошибка помощника: ${chrome.runtime.lastError.message}`;
+          showPopupNotice(`Ошибка помощника: ${chrome.runtime.lastError.message}`);
           return;
         }
         if (resp && resp.ok && resp.path && els.baseFolderFullPath) {
           els.baseFolderFullPath.value = resp.path;
           lastFolderPermState = "resync_needed";
           updatePermissionBanner();
-          els.statusText.textContent = `Путь Проводника: ${resp.path} (подтвердите папку на странице)`;
+          showPopupNotice(`Путь Проводника: ${resp.path} (подтвердите папку на странице)`);
           if (activeTabId && isSupportedGalleryTab) {
             chrome.tabs.sendMessage(activeTabId, { action: "focusPickDirFromPopup" }, () => {
               void chrome.runtime.lastError;
             });
           }
         } else if (resp && resp.notInstalled) {
-          els.statusText.textContent = "Запустите native_host\\install_explorer_helper.bat 1 раз";
+          showPopupNotice("Запустите native_host\\install_explorer_helper.bat 1 раз");
+        } else if (resp && resp.hostExited) {
+          showPopupNotice("Помощник завершился с ошибкой: проверьте Python 3 и install_explorer_helper.bat");
         } else if (resp && resp.error) {
-          els.statusText.textContent = `Ошибка выбора папки: ${resp.error}`;
+          showPopupNotice(`Ошибка выбора папки: ${resp.error}`);
         } else if (resp && resp.cancelled) {
-          els.statusText.textContent = "Выбор папки отменён";
+          showPopupNotice("Выбор папки отменён", 4000);
         }
       }
     );
@@ -147,7 +162,11 @@ if (els.btnBrowseBasePath) {
 
 function updatePermissionBanner() {
   const isFolderMode = els.saveMode.value === "folder";
-  if (!isFolderMode || lastFolderPermState === "granted") {
+  const isArchiveMode = els.saveMode.value === "cbz" || els.saveMode.value === "zip";
+  if (
+    lastFolderPermState === "granted" ||
+    (!isFolderMode && lastFolderPermState === "missing")
+  ) {
     els.permBanner.classList.remove("visible");
     els.permBanner.textContent = "";
     return;
@@ -155,10 +174,11 @@ function updatePermissionBanner() {
   els.permBanner.classList.add("visible");
   if (lastFolderPermState === "resync_needed") {
     els.permBanner.textContent =
-      "Путь Проводника изменён! Чтобы файлы сохранялись в новую папку, нажмите «🔓 Подтвердить новую папку» или «Скачать» на панели страницы (1 клик).";
+      "Путь Проводника изменён! Чтобы файлы и архивы сохранялись в новую папку, нажмите «🔓 Подтвердить новую папку» или «Скачать» на панели страницы (1 клик).";
   } else if (lastFolderPermState === "prompt") {
-    els.permBanner.textContent =
-      "Для записи в папку после перезапуска браузера нажмите кнопку «🔓 Подтвердить папку» или «Скачать» прямо на панели страницы (1 клик).";
+    els.permBanner.textContent = isArchiveMode
+      ? "Для сохранения архивов в выбранную папку после перезапуска браузера нажмите «🔓 Подтвердить папку» или «Скачать» на панели страницы (1 клик)."
+      : "Для записи в папку после перезапуска браузера нажмите кнопку «🔓 Подтвердить папку» или «Скачать» прямо на панели страницы (1 клик).";
   } else {
     els.permBanner.textContent =
       "Базовая папка ещё не выбрана: нажмите «📁 Выбрать базовую папку» на панели страницы 1 раз.";
@@ -234,7 +254,9 @@ async function pollTabStatus() {
           els.startPage.disabled = true;
           els.endPage.disabled = true;
         } else if (isMd) {
-          els.sub.textContent = `MangaDex • ${meta.chapterFolderName || "Глава"} • ${meta.totalPages} стр.${folderInfo}${existingInfo}`;
+          const pagesLabel =
+            Number(meta.totalPages || 0) > 0 ? `${meta.totalPages} стр.` : "стр. по серверу";
+          els.sub.textContent = `MangaDex • ${meta.chapterFolderName || "Глава"} • ${pagesLabel}${folderInfo}${existingInfo}`;
           els.startPage.disabled = false;
           els.endPage.disabled = false;
         } else {
@@ -247,17 +269,29 @@ async function pollTabStatus() {
           !isBatchTitle &&
           (initializedForGid !== meta.gid || initializedTotalPages !== Number(meta.totalPages || 0))
         ) {
-          els.startPage.max = meta.totalPages || 1;
-          els.endPage.max = meta.totalPages || 1;
-          els.startPage.value = isMd ? 1 : (meta.startPage || 1);
-          els.endPage.value = meta.totalPages || 1;
+          const knownTotal = Number(meta.totalPages || 0);
+          if (knownTotal > 0) {
+            els.startPage.max = knownTotal;
+            els.endPage.max = knownTotal;
+            els.startPage.value = isMd ? 1 : (meta.startPage || 1);
+            els.endPage.value = knownTotal;
+            els.endPage.placeholder = "";
+          } else {
+            els.startPage.removeAttribute("max");
+            els.endPage.removeAttribute("max");
+            els.startPage.value = 1;
+            els.endPage.value = "";
+            els.endPage.placeholder = "Все";
+          }
           initializedForGid = meta.gid;
-          initializedTotalPages = Number(meta.totalPages || 0);
+          initializedTotalPages = knownTotal;
         }
 
         const pct = resp.total > 0 ? Math.round((resp.current / resp.total) * 100) : 0;
         els.progressFill.style.width = `${pct}%`;
-        els.statusText.textContent = resp.statusText || "Готов к работе";
+        if (resp.running || Date.now() >= popupNoticeUntil) {
+          els.statusText.textContent = resp.statusText || "Готов к работе";
+        }
         els.counterText.textContent = resp.total > 0 ? `${resp.current}/${resp.total}` : "";
 
         els.btnStart.disabled =
@@ -295,7 +329,11 @@ els.btnStart.addEventListener("click", async (e) => {
   if (!activeTabId) return;
   const settings = await saveSettings();
 
-  if (settings.saveMode === "folder" && lastFolderPermState !== "granted") {
+  const needsPageGestureForDir =
+    (settings.saveMode === "folder" && lastFolderPermState !== "granted") ||
+    ((settings.saveMode === "cbz" || settings.saveMode === "zip") &&
+      (lastFolderPermState === "resync_needed" || lastFolderPermState === "prompt"));
+  if (needsPageGestureForDir) {
     chrome.tabs.sendMessage(activeTabId, { action: "focusPickDirFromPopup" }, () => {
       void chrome.runtime.lastError;
       window.close();
@@ -311,7 +349,7 @@ els.btnStart.addEventListener("click", async (e) => {
       options: {
         ...settings,
         startPage: Number(els.startPage.value || 1),
-        endPage: Number(els.endPage.value || 1)
+        endPage: els.endPage.value !== "" ? Number(els.endPage.value) : 0
       }
     },
     () => {

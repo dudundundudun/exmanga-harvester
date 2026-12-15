@@ -2,6 +2,9 @@
   // === ExManga Harvester Studio v2.3.0 — Парсер метаданных, пагинации и страниц ридера ===
 
   function sanitizeName(str, maxLen = 95) {
+    if (globalThis.MHS_SHARED && typeof globalThis.MHS_SHARED.sanitizeName === "function") {
+      return globalThis.MHS_SHARED.sanitizeName(str, maxLen);
+    }
     let clean = (str || "Manga")
       .replace(/[\\/:*?"<>|~\x00-\x1f]/g, "_")
       .replace(/\s+/g, " ")
@@ -119,6 +122,17 @@
       const gid = vars.gid || (urlMatch ? Number(urlMatch[1]) : 0);
       const token = vars.token || (urlMatch ? urlMatch[2] : "");
 
+      const hasGalleryDom = Boolean(
+        document.querySelector("#gdt") ||
+          document.querySelector("#gn") ||
+          document.querySelector("#gdd")
+      );
+      const cwLink = document.querySelector('a[href*="nw=session"], a[href*="nw=always"]');
+      const h1Text = document.querySelector("h1")?.textContent?.trim() || "";
+      const isContentWarning = Boolean(
+        !hasGalleryDom && (cwLink || /content\s*warning/i.test(h1Text))
+      );
+
       const rawTitle =
         document.querySelector("#gn")?.textContent?.trim() ||
         document.querySelector("#gj")?.textContent?.trim() ||
@@ -138,9 +152,10 @@
         tags,
         galleryUrl: `${window.location.origin}/g/${gid}/${token}/`,
         title: sanitizeName(rawTitle),
-        totalPages,
+        totalPages: isContentWarning ? 0 : totalPages,
         startPage: 1,
-        perPage
+        perPage,
+        isContentWarning
       };
     } else {
       const urlMatch = window.location.pathname.match(/\/s\/([a-f0-9]+)\/(\d+)-(\d+)/i);

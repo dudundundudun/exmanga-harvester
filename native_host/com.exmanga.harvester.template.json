@@ -1,7 +1,7 @@
 {
   "name": "com.exmanga.harvester",
   "description": "ExManga Harvester Windows Explorer Helper",
-  "path": "__RUN_INSTALL_EXPLORER_HELPER_BAT__",
+  "path": "<AUTO_GENERATED_BY_INSTALL_EXPLORER_HELPER_BAT>",
   "type": "stdio",
   "allowed_origins": [
     "chrome-extension://fbfkbcpeggepocnefhialccafhmiggbe/"

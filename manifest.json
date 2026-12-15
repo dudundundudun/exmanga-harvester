@@ -51,9 +51,14 @@
         "styles.css"
       ],
       "js": [
+        "shared.js",
         "zip_builder.js",
         "parser.js",
         "mangadex.js",
+        "fs_storage.js",
+        "ui_panel.js",
+        "exhentai_runner.js",
+        "mangadex_runner.js",
         "content.js"
       ],
       "run_at": "document_idle"

@@ -1,22 +1,44 @@
 // ExManga Harvester Studio v2.3.0 — Фоновый сервис (Manifest V3 Service Worker)
 
+if (typeof importScripts === "function") {
+  try {
+    importScripts("shared.js");
+  } catch (err) {
+    console.warn("[ExManga Harvester] Не удалось загрузить shared.js через importScripts:", err);
+  }
+}
+
+const SHARED = globalThis.MHS_SHARED || {};
 const NATIVE_HOST_NAME = "com.exmanga.harvester";
 
-const DEFAULT_SETTINGS = {
-  saveMode: "folder",                     // "folder" | "cbz" | "zip"
-  quality: "webp",                        // "webp" | "original"
-  delayMs: 1200,                          // Целевой интервал между запросами к API (мс)
-  maxRetries: 3,                          // Попытки смены зеркала через ?nl=...
-  folderTemplate: "{title}",              // "{title}" | "[{gid}] {title}" | "Manga/{title}"
-  fileTemplate: "{page_pad}_{orig_name}", // "{page_pad}" | "{page_pad}_{orig_name}"
-  baseFolderFullPath: "",                 // Полный путь к базовой папке для Проводника Windows
-  syncedHandleName: "",                   // Имя папки, привязанной через File System Access API
-  syncedHandlesByOrigin: {},              // Синхронизация handle по каждому origin (ExHentai/MangaDex)
-  needsFolderHandleSync: false,           // Требуется ли перевыбор папки на странице после смены пути
-  smartResume: true,                      // Пропускать уже скачанные файлы в папке
-  includeComicInfo: true,                 // Добавлять ComicInfo.xml с метаданными и тегами
-  fallbackOriginal: true                  // Авто-фоллбэк на WebP при лимите GP/509 у fullimg
+const DEFAULT_SETTINGS = SHARED.DEFAULT_SETTINGS || {
+  saveMode: "folder",
+  quality: "webp",
+  delayMs: 1200,
+  mdDelayMs: 350,
+  maxRetries: 3,
+  folderTemplate: "{title}",
+  fileTemplate: "{page_pad}_{orig_name}",
+  baseFolderFullPath: "",
+  syncedHandleName: "",
+  syncedHandlesByOrigin: {},
+  needsFolderHandleSync: false,
+  smartResume: true,
+  includeComicInfo: true,
+  fallbackOriginal: true
 };
+
+const CONTENT_SCRIPT_FILES = SHARED.CONTENT_SCRIPT_FILES || [
+  "shared.js",
+  "zip_builder.js",
+  "parser.js",
+  "mangadex.js",
+  "fs_storage.js",
+  "ui_panel.js",
+  "exhentai_runner.js",
+  "mangadex_runner.js",
+  "content.js"
+];
 
 const TARGET_URL_PATTERNS = [
   "*://exhentai.org/g/*",
@@ -35,6 +57,78 @@ const SUPPORTED_INJECT_URL_RE =
   /^https?:\/\/([^/]*\.)?(exhentai|e-hentai|mangadex)\.org(\/|$)/i;
 const TRUSTED_CREDENTIAL_HOST_RE = /(^|\.)(exhentai|e-hentai|mangadex)\.org$/i;
 const IMAGE_FETCH_TIMEOUT_MS = 25000;
+const LARGE_IMAGE_PORT_THRESHOLD = 32 * 1024 * 1024; // > 32 МБ передаём чанками через Port (обход лимита IPC 64 MiB)
+const IMAGE_STREAM_CHUNK_BYTES = 8 * 1024 * 1024;    // 8 МБ на чанк (~10.7 МБ Base64)
+const LARGE_IMAGE_TTL_MS = 60000;
+const pendingLargeImages = new Map();
+
+function storePendingLargeImage(bytes, meta = {}) {
+  const streamId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const timer = setTimeout(() => {
+    pendingLargeImages.delete(streamId);
+  }, LARGE_IMAGE_TTL_MS);
+  pendingLargeImages.set(streamId, { bytes, meta, timer });
+  return streamId;
+}
+
+if (chrome.runtime && chrome.runtime.onConnect && typeof chrome.runtime.onConnect.addListener === "function") {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== "mhs-image-stream") return;
+    let disconnected = false;
+    port.onDisconnect.addListener(() => {
+      disconnected = true;
+    });
+    port.onMessage.addListener((msg) => {
+      if (!msg || msg.action !== "pullImageChunks" || !msg.streamId) return;
+      const entry = pendingLargeImages.get(msg.streamId);
+      if (!entry) {
+        if (!disconnected) {
+          try {
+            port.postMessage({
+              type: "error",
+              error: "Буфер крупного изображения истёк или уже был передан"
+            });
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      clearTimeout(entry.timer);
+      pendingLargeImages.delete(msg.streamId);
+
+      const { bytes } = entry;
+      const totalBytes = bytes.length;
+      try {
+        for (let offset = 0; offset < totalBytes; offset += IMAGE_STREAM_CHUNK_BYTES) {
+          if (disconnected) return;
+          const end = Math.min(offset + IMAGE_STREAM_CHUNK_BYTES, totalBytes);
+          const slice = bytes.subarray(offset, end);
+          port.postMessage({
+            type: "chunk",
+            offset,
+            totalBytes,
+            base64: uint8ToBase64(slice)
+          });
+        }
+        if (!disconnected) {
+          port.postMessage({ type: "done", totalBytes });
+        }
+      } catch (err) {
+        if (!disconnected) {
+          try {
+            port.postMessage({
+              type: "error",
+              error: err && err.message ? err.message : String(err)
+            });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+  });
+}
 
 function isAllowedHttpUrl(rawUrl) {
   try {
@@ -44,20 +138,24 @@ function isAllowedHttpUrl(rawUrl) {
     }
     const host = (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
     if (!host) return false;
+    const bareHost = host.replace(/^\[|\]$/g, "");
     if (
-      host === "localhost" ||
-      host.endsWith(".localhost") ||
-      host === "0.0.0.0" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      /^127\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^0\./.test(host) ||
-      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) ||
-      /^\[?(fc|fd|fe80:|::ffff:)/i.test(host) ||
-      /^(0x[0-9a-f]+|\d+)$/i.test(host)
+      bareHost === "localhost" ||
+      bareHost.endsWith(".localhost") ||
+      bareHost === "0.0.0.0" ||
+      bareHost === "::" ||
+      bareHost === "::1" ||
+      /^(0+:){2,7}0*$/.test(bareHost) ||
+      /^(0+:){2,7}0*1$/.test(bareHost) ||
+      /^127\./.test(bareHost) ||
+      /^169\.254\./.test(bareHost) ||
+      /^10\./.test(bareHost) ||
+      /^192\.168\./.test(bareHost) ||
+      /^0\./.test(bareHost) ||
+      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(bareHost) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(bareHost) ||
+      /^(fc|fd|fe[89ab]|::ffff:|0*:0*:0*:0*:0*:ffff:)/i.test(bareHost) ||
+      /^(0x[0-9a-f]+|\d+)$/i.test(bareHost)
     ) {
       return false;
     }
@@ -84,15 +182,15 @@ function sanitizeDownloadRelativePath(rawPath) {
       .filter((part) => part && part !== "." && part !== "..")
       .map((part, idx, arr) => {
         const isLast = idx === arr.length - 1;
+        if (typeof SHARED.sanitizeName === "function") {
+          return SHARED.sanitizeName(part, isLast ? 110 : 95) || (isLast ? "Manga.cbz" : "Manga");
+        }
         let clean = part
           .replace(/[\\/:*?"<>|~\x00-\x1f]/g, "_")
           .replace(/\s+/g, " ")
-          .trim();
-        if (!isLast) {
-          clean = clean.replace(/^[. ]+|[. ]+$/g, "");
-        } else {
-          clean = clean.replace(/^[. ]+/, "");
-        }
+          .trim()
+          .slice(0, isLast ? 110 : 95);
+        clean = isLast ? clean.replace(/^[. ]+/, "") : clean.replace(/^[. ]+|[. ]+$/g, "");
         if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i.test(clean)) {
           clean = `_${clean}`;
         }
@@ -142,7 +240,8 @@ function sendNativeHostRequest(payload) {
       if (chrome.runtime.lastError) {
         const msg = chrome.runtime.lastError.message || "Native host error";
         const notInstalled = /not found|forbidden/i.test(msg);
-        resolve({ ok: false, notInstalled, error: msg });
+        const hostExited = !notInstalled && /exited|disconnected|pipe/i.test(msg);
+        resolve({ ok: false, notInstalled, hostExited, error: msg });
         return;
       }
       resolve(resp || { ok: false, error: "Пустой ответ помощника" });
@@ -171,11 +270,21 @@ function downloadUrlAndWait(url, rawFilename, conflictAction = "overwrite", time
         }
 
         let settled = false;
+        const keepAliveTimer = setInterval(() => {
+          try {
+            if (chrome.runtime && typeof chrome.runtime.getPlatformInfo === "function") {
+              chrome.runtime.getPlatformInfo(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        }, 20000);
         const finish = (result) => {
           if (settled) return;
           settled = true;
           chrome.downloads.onChanged.removeListener(onChanged);
           clearTimeout(timer);
+          clearInterval(keepAliveTimer);
           resolve(result);
         };
 
@@ -267,7 +376,7 @@ async function reinjectOpenGalleryTabs() {
         });
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ["zip_builder.js", "parser.js", "mangadex.js", "content.js"]
+          files: CONTENT_SCRIPT_FILES
         });
       } catch {
         // Вкладка ещё грузится или недоступна
@@ -293,7 +402,7 @@ async function injectIntoTab(tabId) {
     });
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["zip_builder.js", "parser.js", "mangadex.js", "content.js"]
+      files: CONTENT_SCRIPT_FILES
     });
     return { ok: true };
   } catch (err) {
@@ -311,21 +420,31 @@ chrome.runtime.onInstalled.addListener(async () => {
   await reinjectOpenGalleryTabs();
 });
 
-chrome.runtime.onStartup.addListener(() => {
-  reinjectOpenGalleryTabs();
-});
+// На старте браузера Chrome сам внедряет content_scripts по manifest.json —
+// повторная инъекция из onStartup не нужна (исключает дублирование CSS/JS и запросов API).
 
 async function fetchOnceWithTimeout(url, credentialsMode, timeoutMs = IMAGE_FETCH_TIMEOUT_MS) {
+  if (!isAllowedHttpUrl(url)) {
+    const ssrfErr = new Error("Заблокирован небезопасный URL (SSRF)");
+    ssrfErr.isSsrfBlocked = true;
+    throw ssrfErr;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       method: "GET",
       credentials: credentialsMode,
       cache: "no-store",
       redirect: "follow",
       signal: controller.signal
     });
+    if (res && res.url && !isAllowedHttpUrl(res.url)) {
+      const ssrfErr = new Error("Заблокирован небезопасный редирект (SSRF)");
+      ssrfErr.isSsrfBlocked = true;
+      throw ssrfErr;
+    }
+    return res;
   } catch (err) {
     if (err && err.name === "AbortError") {
       throw new Error(`Таймаут загрузки изображения (${Math.round(timeoutMs / 1000)} с)`);
@@ -345,12 +464,16 @@ async function fetchWithFallback(url, includeCreds, site = "exhentai") {
   try {
     res = await fetchOnceWithTimeout(url, mode);
   } catch (err) {
+    if (err && err.isSsrfBlocked) {
+      throw err;
+    }
     if (mode === "include") {
       try {
         const retryRes = await fetchOnceWithTimeout(url, "omit");
         if (retryRes.ok) return retryRes;
         res = retryRes;
-      } catch {
+      } catch (retryErr) {
+        if (retryErr && retryErr.isSsrfBlocked) throw retryErr;
         // ignore fallback error and rethrow original
       }
     }
@@ -508,17 +631,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         const etag = (res.headers.get("etag") || "").toLowerCase();
-        if (
-          site === "mangadex" &&
-          (etag.includes("5ed7c990-e858") ||
-            (bytes.length === 59480 &&
-              contentType.includes("image/jpeg") &&
-              /\.(png|webp|gif|avif)(\?|$)/i.test(msg.url || "")))
-        ) {
+        const isHotlinkStub =
+          typeof SHARED.isMangaDexHotlinkPlaceholder === "function"
+            ? SHARED.isMangaDexHotlinkPlaceholder({
+                contentType,
+                byteLength: bytes.length,
+                etag,
+                url: msg.url
+              })
+            : etag.includes("5ed7c990-e858") ||
+              (bytes.length === 59480 &&
+                contentType.includes("image/jpeg") &&
+                /\.(png|webp|gif|avif)(\?|$)/i.test(msg.url || ""));
+        if (site === "mangadex" && isHotlinkStub) {
           sendResponse({
             ok: false,
             isQuotaOrLimit: false,
             error: "Узел CDN MangaDex вернул заглушку анти-хотлинка вместо страницы"
+          });
+          return;
+        }
+
+        if (bytes.length > LARGE_IMAGE_PORT_THRESHOLD) {
+          const streamId = storePendingLargeImage(bytes, {
+            contentType,
+            finalUrl: res.url || msg.url
+          });
+          sendResponse({
+            ok: true,
+            chunked: true,
+            streamId,
+            size: bytes.length,
+            contentType,
+            finalUrl: res.url || msg.url
           });
           return;
         }
@@ -569,6 +714,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   // Автопоиск полного пути выбранной папки по временному файлу-маячку
+  // Запись в chrome.storage.local (включая syncedHandlesByOrigin) выполняет вызывающий content.js атомарно
   if (msg.action === "locateFolderViaNative") {
     (async () => {
       const nativeRes = await sendNativeHostRequest({
@@ -576,18 +722,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         folderName: String(msg.folderName || ""),
         markerFile: String(msg.markerFile || "")
       });
-      if (nativeRes && nativeRes.ok && nativeRes.path) {
-        const stored = await chrome.storage.local.get(["harvesterSettings"]);
-        await chrome.storage.local.set({
-          harvesterSettings: {
-            ...DEFAULT_SETTINGS,
-            ...(stored?.harvesterSettings || {}),
-            baseFolderFullPath: nativeRes.path,
-            syncedHandleName: String(msg.folderName || ""),
-            needsFolderHandleSync: false
-          }
-        });
-      }
       sendResponse(nativeRes);
     })();
     return true;
@@ -607,14 +741,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
       if (nativeRes && nativeRes.ok && nativeRes.path) {
         const pickedPath = String(nativeRes.path).trim();
-        const pickedLeaf =
-          pickedPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-        const syncedName = String(prevSettings.syncedHandleName || "").trim();
-        const prevPath = String(prevSettings.baseFolderFullPath || "").trim();
         const needsResync =
-          !syncedName ||
-          pickedLeaf.toLowerCase() !== syncedName.toLowerCase() ||
-          Boolean(prevPath && prevPath.toLowerCase() !== pickedPath.toLowerCase());
+          typeof SHARED.computeNeedsFolderSync === "function"
+            ? SHARED.computeNeedsFolderSync(prevSettings, pickedPath)
+            : true;
 
         await chrome.storage.local.set({
           harvesterSettings: {
@@ -625,6 +755,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             needsFolderHandleSync: needsResync
           }
         });
+
+        // Подсвечиваем кнопку подтверждения на странице из background.js,
+        // т.к. Chrome автоматически закрывает окно Popup при открытии системного диалога
+        if (needsResync && typeof msg.tabId === "number") {
+          try {
+            chrome.tabs.sendMessage(msg.tabId, { action: "focusPickDirFromPopup" }, () => {
+              void chrome.runtime.lastError;
+            });
+          } catch {
+            // вкладка могла быть закрыта
+          }
+        }
       }
       sendResponse(nativeRes);
     })();
@@ -649,6 +791,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       sendResponse(res);
     })();
+    return true;
+  }
+
+  // Проверка наличия уже запущенной загрузки по blobUrl (защита от дубля <a download> при обрыве канала SW)
+  if (msg.action === "findDownloadByUrl") {
+    if (typeof msg.blobUrl !== "string" || !/^blob:https?:\/\//i.test(msg.blobUrl)) {
+      sendResponse({ ok: false, found: false });
+      return false;
+    }
+    try {
+      chrome.downloads.search({ url: msg.blobUrl, limit: 1 }, (items) => {
+        if (chrome.runtime.lastError || !items || !items[0]) {
+          sendResponse({ ok: true, found: false });
+          return;
+        }
+        const item = items[0];
+        sendResponse({
+          ok: true,
+          found: true,
+          downloadId: item.id,
+          state: item.state,
+          filename: item.filename || ""
+        });
+      });
+    } catch {
+      sendResponse({ ok: false, found: false });
+    }
     return true;
   }
 

@@ -39,7 +39,10 @@
     for (const file of files) {
       const nameBytes = encoder.encode(file.name);
       const data = file.data instanceof Uint8Array ? file.data : encoder.encode(String(file.data));
-      const crc = crc32(data);
+      const crc =
+        typeof file.crc32 === "number" && Number.isFinite(file.crc32)
+          ? file.crc32 >>> 0
+          : crc32(data);
 
       const lfh = new Uint8Array(30 + nameBytes.length);
       const lfhView = new DataView(lfh.buffer);
@@ -90,6 +93,7 @@
 
   function escapeXml(str) {
     return String(str || "")
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -126,6 +130,12 @@
       else if (langList.includes("chinese")) langIso = "zh";
     }
 
+    const origLang = String(meta.originalLanguage || "").trim().toLowerCase();
+    const mangaReadingDir =
+      !isMd || !origLang || origLang === "ja" || origLang === "ja-ro"
+        ? "YesAndRightToLeft"
+        : "No";
+
     const currentHref =
       typeof window !== "undefined" && window.location ? window.location.href : "";
     const noteId = isMd ? `MangaDex: ${meta.chapterId || meta.gid}` : `GID: ${meta.gid}`;
@@ -147,7 +157,7 @@
       scanInfo ? `  <ScanInformation>${escapeXml(scanInfo)}</ScanInformation>` : null,
       `  <PageCount>${Number(meta.totalPages || 0)}</PageCount>`,
       `  <LanguageISO>${escapeXml(langIso)}</LanguageISO>`,
-      `  <Manga>YesAndRightToLeft</Manga>`,
+      `  <Manga>${mangaReadingDir}</Manga>`,
       `  <Web>${escapeXml(meta.galleryUrl || currentHref)}</Web>`,
       `  <Notes>Downloaded with ExManga Harvester Studio v2.3.0 (${escapeXml(noteId)})</Notes>`,
       "</ComicInfo>",

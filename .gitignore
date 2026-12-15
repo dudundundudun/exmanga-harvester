@@ -1,0 +1,4 @@
+# Generated local Native Messaging host manifest (contains machine-specific absolute path)
+native_host/com.exmanga.harvester.json
+native_host/__pycache__/
+*.pyc

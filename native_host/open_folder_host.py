@@ -49,8 +49,10 @@ def send_message(payload):
 def resolve_safe_target(base_dir, sub_path):
     raw_base = str(base_dir or "").strip()
     if not raw_base:
-        return None, "Base directory path is empty"
+        return None, False, "Base directory path is empty"
     base_abs = os.path.abspath(raw_base)
+    if not os.path.isdir(base_abs):
+        return None, False, f"Folder does not exist: {base_abs}"
 
     target = base_abs
     if sub_path:
@@ -63,14 +65,33 @@ def resolve_safe_target(base_dir, sub_path):
             try:
                 if os.path.commonpath([base_abs, candidate]) == base_abs:
                     target = candidate
+                else:
+                    return base_abs, False, None
             except ValueError:
-                return None, "Invalid target path"
+                return None, False, "Invalid target path"
 
+    if os.path.isfile(target):
+        return target, True, None
     if os.path.isdir(target):
-        return target, None
-    if os.path.isdir(base_abs):
-        return base_abs, None
-    return None, f"Folder does not exist: {base_abs}"
+        return target, False, None
+
+    # Если конкретный файл/подпапка не найдены (например, архив переименован),
+    # поднимаемся к ближайшему существующему каталогу внутри base_abs
+    curr = os.path.dirname(target)
+    while curr and curr != target:
+        try:
+            if os.path.commonpath([base_abs, curr]) != base_abs:
+                break
+        except ValueError:
+            break
+        if os.path.isdir(curr):
+            return curr, False, None
+        nxt = os.path.dirname(curr)
+        if nxt == curr:
+            break
+        curr = nxt
+
+    return base_abs, False, None
 
 
 def _has_marker(dir_path, marker_file):
@@ -130,36 +151,36 @@ def locate_folder_by_marker(folder_name, marker_file, hint_roots=None):
         if os.path.isdir(direct) and _has_marker(direct, marker_file):
             return direct
 
-    # Bounded BFS up to depth 3 across roots (skipping heavy system folders and with time/node guard)
+    # Unified multi-root BFS up to depth 5 across all roots evenly (so C:\ cannot starve D:\)
     visited = set()
     deadline = time.monotonic() + 8.0
     max_visited = 25000
-    for root in unique_roots:
-        queue = deque([(root, 0)])
-        while queue:
-            if time.monotonic() > deadline or len(visited) >= max_visited:
-                return None
-            curr, depth = queue.popleft()
-            norm_curr = os.path.normcase(curr)
-            if norm_curr in visited:
-                continue
-            visited.add(norm_curr)
-            if depth >= 3:
-                continue
-            try:
-                with os.scandir(curr) as it:
-                    for entry in it:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        name_l = entry.name.lower()
-                        if name_l in SKIP_DIRS or name_l.startswith("."):
-                            continue
-                        if name_l == target_lower and _has_marker(entry.path, marker_file):
-                            return entry.path
-                        if depth + 1 < 3:
-                            queue.append((entry.path, depth + 1))
-            except OSError:
-                continue
+    max_depth = 5
+    queue = deque((root, 0) for root in unique_roots)
+    while queue:
+        if time.monotonic() > deadline or len(visited) >= max_visited:
+            return None
+        curr, depth = queue.popleft()
+        norm_curr = os.path.normcase(curr)
+        if norm_curr in visited:
+            continue
+        visited.add(norm_curr)
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(curr) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    name_l = entry.name.lower()
+                    if name_l in SKIP_DIRS or name_l.startswith("."):
+                        continue
+                    if name_l == target_lower and _has_marker(entry.path, marker_file):
+                        return entry.path
+                    if depth + 1 < max_depth:
+                        queue.append((entry.path, depth + 1))
+        except OSError:
+            continue
 
     return None
 
@@ -192,12 +213,21 @@ def pick_folder_dialog(initial_dir=""):
             ps_script = (
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                 "Add-Type -AssemblyName System.Windows.Forms; "
+                "$f = New-Object System.Windows.Forms.Form; "
+                "$f.TopMost = $true; "
+                "$f.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen; "
+                "$f.ShowInTaskbar = $false; "
+                "$f.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; "
                 "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
                 "$d.Description = 'Выберите базовую папку для манги'; "
+                "$d.ShowNewFolderButton = $true; "
                 "$d.SelectedPath = $env:MHS_INIT_DIR; "
-                "$res = $d.ShowDialog(); "
-                "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { "
-                "Write-Output $d.SelectedPath }"
+                "try { "
+                "  $res = $d.ShowDialog($f); "
+                "  if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { "
+                "    Write-Output $d.SelectedPath "
+                "  } "
+                "} finally { $f.Dispose(); $d.Dispose() }"
             )
             env = os.environ.copy()
             env["MHS_INIT_DIR"] = init
@@ -241,18 +271,21 @@ def main():
             return
 
         if action == "openFolder":
-            target, err = resolve_safe_target(msg.get("baseDir"), msg.get("subPath"))
+            target, is_file, err = resolve_safe_target(msg.get("baseDir"), msg.get("subPath"))
             if err or not target:
                 send_message({"ok": False, "error": err or "Path not found"})
                 return
 
             if os.name == "nt":
-                subprocess.Popen(
-                    ["explorer.exe", os.path.normpath(target)],
-                    close_fds=True,
+                norm_target = os.path.normpath(target)
+                cmd = (
+                    ["explorer.exe", "/select,", norm_target]
+                    if is_file
+                    else ["explorer.exe", norm_target]
                 )
+                subprocess.Popen(cmd, close_fds=True)
 
-            send_message({"ok": True, "opened": target})
+            send_message({"ok": True, "opened": target, "selectedFile": is_file})
             return
 
         if action == "locateFolder":
